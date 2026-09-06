@@ -1,0 +1,149 @@
+name: Verify the built wheel
+description: >-
+  Install the built wheel into a clean environment and prove that what gets
+  imported is that wheel rather than the checkout sitting beside it.
+
+# Shared by ci.yml and release.yml. One copy, because a fix applied to one of
+# two copies is how a release rehearsal stops rehearsing the release.
+
+inputs:
+  dist:
+    description: Directory holding the built distributions.
+    required: false
+    default: dist
+  venv:
+    description: Where to build the clean environment.
+    required: false
+    default: /tmp/fresh
+  list-plugin:
+    description: Also run `npe2 list` and require napari-nd2 in its output.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: The distributions must contain only what they are meant to
+      shell: bash
+      # setuptools treats *.egg-info/ as the source for .dist-info/, so anything
+      # left sitting in that directory is copied into the wheel. check-manifest
+      # cannot catch that: it compares the sdist against version control and
+      # ignores egg-info entirely. This looks at what is actually inside.
+      #
+      # A whitelist rather than a blocklist: the failure this guards against is
+      # an unexpected file appearing, not an expected one going missing.
+      run: |
+        python - "${{ inputs.dist }}" <<'PY'
+        import sys
+        import glob
+        import tarfile
+        import pathlib
+        import zipfile
+
+        dist = sys.argv[1]
+
+        ALLOWED_WHEEL = {
+            "napari_nd2/__init__.py",
+            "napari_nd2/_bridge.py",
+            "napari_nd2/_core.py",
+            "napari_nd2/_files.py",
+            "napari_nd2/_reader.py",
+            "napari_nd2/_registry.py",
+            "napari_nd2/_settings.py",
+            "napari_nd2/_utils.py",
+            "napari_nd2/_widget.py",
+            "napari_nd2/napari.yaml",
+        }
+        # Everything setuptools itself writes into the metadata directory.
+        ALLOWED_DIST_INFO = {"METADATA", "WHEEL", "RECORD", "entry_points.txt", "top_level.txt"}
+
+        failures = []
+
+        wheel = glob.glob(f"{dist}/*.whl")[0]
+        for name in zipfile.ZipFile(wheel).namelist():
+            if name in ALLOWED_WHEEL:
+                continue
+            parts = name.split("/")
+            if len(parts) > 1 and parts[0].endswith(".dist-info"):
+                rest = "/".join(parts[1:])
+                if rest in ALLOWED_DIST_INFO or rest.startswith("licenses/"):
+                    continue
+            failures.append(f"wheel: {name}")
+
+        sdist = glob.glob(f"{dist}/*.tar.gz")[0]
+        with tarfile.open(sdist) as archive:
+            for name in archive.getnames():
+                rest = "/".join(name.split("/")[1:])
+                if not rest:
+                    continue
+                stem = pathlib.PurePosixPath(rest)
+                if len(stem.parts) > 1 and stem.parts[0].endswith(".egg-info"):
+                    if stem.name not in {
+                        "PKG-INFO",
+                        "SOURCES.txt",
+                        "dependency_links.txt",
+                        "entry_points.txt",
+                        "requires.txt",
+                        "top_level.txt",
+                    }:
+                        failures.append(f"sdist: {rest}")
+                if rest.startswith(".data/"):
+                    failures.append(f"sdist: {rest}")
+
+        if failures:
+            print("Unexpected files in the distributions:")
+            for line in failures:
+                print("  ", line)
+            raise SystemExit(1)
+        print("wheel and sdist contain only what they should")
+        PY
+
+    - name: Install the wheel into a clean environment
+      shell: bash
+      run: |
+        set -euo pipefail
+        python -m venv "${{ inputs.venv }}"
+        "${{ inputs.venv }}/bin/pip" install --upgrade pip
+        "${{ inputs.venv }}/bin/pip" install "${{ inputs.dist }}"/*.whl
+        # The wheel pulls napari itself, so only a Qt binding and the manifest
+        # validator have to be added.
+        "${{ inputs.venv }}/bin/pip" install PyQt6 npe2
+
+    - name: Import the plugin from the installed wheel
+      shell: bash
+      # From the runner's temp directory, never the checkout. `python -c` puts
+      # the current directory first on sys.path, so from the repository root this
+      # imports ./napari_nd2, the source tree, and never loads the wheel it is
+      # meant to be proving. The assertion makes that visible instead of silent.
+      working-directory: ${{ runner.temp }}
+      run: |
+        "${{ inputs.venv }}/bin/python" - <<'PY'
+        import pathlib
+        import sysconfig
+
+        import napari_nd2
+        from napari_nd2._widget import ND2DockWidget
+
+        print("napari_nd2.__file__:", napari_nd2.__file__)
+        site = pathlib.Path(sysconfig.get_paths()["purelib"]).resolve()
+        module = pathlib.Path(napari_nd2.__file__).resolve()
+        if site not in module.parents:
+            raise SystemExit(f"imported {module}, not the wheel under {site}")
+        print("reader:", napari_nd2.get_reader("/x.nd2") is not None)
+        print("widget:", ND2DockWidget.__name__)
+        PY
+
+    - name: Validate the npe2 manifest
+      shell: bash
+      # By package name, not by path: `npe2 validate .` fails with a confusing
+      # "could not find manifest" even when the manifest is perfectly valid.
+      # From the temp directory as well, so it reads the installed distribution
+      # rather than finding the checkout underfoot.
+      working-directory: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+        "${{ inputs.venv }}/bin/npe2" validate napari-nd2
+        if [ "${{ inputs.list-plugin }}" = "true" ]; then
+          "${{ inputs.venv }}/bin/npe2" list | grep -q 'napari-nd2'
+          echo "npe2 lists napari-nd2"
+        fi

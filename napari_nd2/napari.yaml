@@ -1,0 +1,26 @@
+name: napari-nd2
+display_name: ND2 Reader
+schema_version: 0.2.1
+# Read by npe2api, which builds the napari-hub index. A plugin whose visibility
+# is anything other than public is dropped from that index entirely.
+visibility: public
+categories:
+  - IO
+contributions:
+  commands:
+    - id: napari-nd2.get_reader
+      title: Read Nikon ND2 file
+      python_name: napari_nd2:get_reader
+    - id: napari-nd2.make_widget
+      title: Open ND2 Dock Widget
+      python_name: napari_nd2._widget:ND2DockWidget
+  readers:
+    - command: napari-nd2.get_reader
+      # Both cases spelled out. npe2 matches case-insensitively today, but the
+      # manifest is the contract and a Windows or Linux user writing .ND2 should
+      # not depend on that staying true.
+      filename_patterns: ['*.nd2', '*.ND2']
+      accepts_directories: false
+  widgets:
+    - command: napari-nd2.make_widget
+      display_name: ND2 Loader

@@ -1,0 +1,13 @@
+# Characters this repository is allowed to use beyond printable ASCII.
+# One per line, literal or U+XXXX. Everything else fails the scan.
+#
+# The test for an entry is whether the character carries meaning a reader needs
+# and ASCII cannot express. Typography that merely looks nicer does not qualify:
+# em dashes, en dashes, curly quotes and ellipses are rewritten, never listed.
+
+U+00B5   # micro sign, as in "0.046 um" written properly
+U+00D7   # multiplication sign, for voxel dimensions and grid shapes
+U+00B0   # degree sign
+U+2192   # rightwards arrow, for GUI menu paths: Plugins -> ND2 Loader
+U+00B7   # middle dot, the separator in the widget's axes line: P 10 . Z 81
+U+00E4   # a-umlaut, in an author's name

@@ -1,0 +1,82 @@
+name: A file will not open
+description: An .nd2 file fails to open, opens wrongly, or crashes the widget
+labels: ["bug", "file"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Nearly every one of these comes down to something
+        in the file that the test suite has never seen, so the details below are
+        what make it fixable rather than guesswork.
+
+  - type: textarea
+    id: what-happens
+    attributes:
+      label: What happens
+      description: What you did, and what the plugin did instead of opening the file.
+      placeholder: |
+        Browsed to the file, metadata appeared, clicked Load, and no layer was added.
+    validations:
+      required: true
+
+  - type: textarea
+    id: message
+    attributes:
+      label: The message or traceback
+      description: >-
+        Copy the notification text, or the traceback from napari's error console
+        if there is one. Paste it as text rather than a screenshot so it can be
+        searched.
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: nd2-dump
+    attributes:
+      label: What the file says about itself
+      description: >-
+        Run this and paste the output. It reads metadata only -- no pixel data,
+        and nothing about your image content leaves your machine.
+      value: |
+        python -c "
+        import nd2, sys
+        with nd2.ND2File(sys.argv[1]) as f:
+            print('sizes     ', f.sizes)
+            print('dtype     ', f.dtype)
+            print('is_rgb    ', f.is_rgb)
+            print('is_legacy ', f.is_legacy)
+            print('voxel     ', f.voxel_size())
+            print('experiment', [(l.type, getattr(l, 'count', None)) for l in f.experiment])
+            print('channels  ', [c.channel.name for c in f.metadata.channels] if f.metadata else None)
+        " /path/to/your.nd2
+      render: shell
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: >-
+        Paste the output of `napari --info`, or at least the napari, napari-nd2,
+        nd2, numpy and Qt binding versions.
+      placeholder: napari 0.8.0, napari-nd2 0.1.0, nd2 0.11.3, numpy 2.5.2, PyQt6 6.11.0, macOS 15
+    validations:
+      required: true
+
+  - type: dropdown
+    id: can-share
+    attributes:
+      label: Can you share the file?
+      description: >-
+        You do not have to. The metadata dump above is often enough. If you can,
+        a file that reproduces the problem makes it far more likely to get fixed
+        and to stay fixed, because it becomes a test.
+      options:
+        - "Yes, I can share the file"
+        - "Yes, but only privately"
+        - "No, but I can run any commands you suggest"
+        - "No"
+    validations:
+      required: true

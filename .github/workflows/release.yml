@@ -1,0 +1,395 @@
+name: Release
+
+# Two ways in, and neither fires by accident:
+#   * PUSHING a v* tag publishes to PyPI, then creates the GitHub release
+#   * running the workflow by hand publishes to TestPyPI, for rehearsal, and
+#     reaches neither PyPI nor a v* release whatever ref it is run on
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      zenodo_rehearsal:
+        description: >-
+          Also create a throwaway GitHub release, to check that the Zenodo
+          webhook fires. Uses a rehearsal-<run_id> tag, never a v* one.
+        type: boolean
+        default: false
+
+# Nothing workflow-wide. Each job below asks for exactly what it needs, so the
+# build job cannot mint an OIDC token and the publish job cannot write to the
+# repository.
+permissions: {}
+
+# One release at a time, repository-wide. The group is deliberately a constant
+# rather than keyed on the ref: keyed on the ref, two tags pushed close together
+# land in different groups and publish concurrently, which is the case worth
+# serialising. Never cancel in progress -- a half-finished release, where PyPI
+# has the upload but no GitHub release exists, is worse than a slow one.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    # Everything that has to agree before anything is published. A Zenodo record
+    # is minted from this metadata and can never be edited or deleted, so a
+    # stale version or date here is permanent. Fails with the file to fix.
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Tag, pyproject and CITATION.cff must agree
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME#v}"
+          PYPROJECT="$(python -c 'import tomllib,pathlib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')"
+          CITATION="$(python -c '
+          import pathlib, re, sys
+          text = pathlib.Path("CITATION.cff").read_text()
+          m = re.search(r"^version:\s*[\"\x27]?([^\"\x27\s]+)", text, re.M)
+          sys.exit("CITATION.cff has no version field") if not m else print(m.group(1))
+          ')"
+          echo "tag=$TAG  pyproject=$PYPROJECT  CITATION.cff=$CITATION"
+          if [ "$TAG" != "$PYPROJECT" ]; then
+            echo "::error file=pyproject.toml::version is $PYPROJECT but the tag says $TAG"
+            exit 1
+          fi
+          if [ "$TAG" != "$CITATION" ]; then
+            echo "::error file=CITATION.cff::version is $CITATION but the tag says $TAG"
+            exit 1
+          fi
+
+      - name: CITATION.cff version and date-released must match the tag
+        # `%cs` prints the committer date in the commit's OWN timezone, not the
+        # runner's, so a tag made at 23:30 in Berlin reads as that day here and an
+        # exact comparison is safe. Both halves are checked in one step, so a tag
+        # cannot be published against a version or a date left over from the last
+        # release. scripts/bump_version.py writes the two together.
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME#v}"
+          COMMIT_DATE="$(git log -1 --format=%cs "${GITHUB_REF_NAME}^{commit}")"
+          python - "$TAG" "$COMMIT_DATE" <<'PY'
+          import pathlib, re, sys
+
+          tag, commit_date = sys.argv[1:3]
+          text = pathlib.Path("CITATION.cff").read_text()
+
+          def field(name):
+              m = re.search(rf"^{name}:\s*[\"\x27]?([^\"\x27\s]+)", text, re.M)
+              if not m:
+                  print(f"::error file=CITATION.cff::no {name} field")
+                  raise SystemExit(1)
+              return m.group(1)
+
+          version, released = field("version"), field("date-released")
+          print(f"tag={tag}  version={version}  tagged commit={commit_date}  date-released={released}")
+          failed = False
+          if version != tag:
+              print(f"::error file=CITATION.cff::version is {version} but the tag says {tag}")
+              failed = True
+          if released != commit_date:
+              print(
+                  f"::error file=CITATION.cff::date-released is {released}, but the tagged "
+                  f"commit is from {commit_date}. Run scripts/bump_version.py to set the "
+                  "version and the date together."
+              )
+              failed = True
+          raise SystemExit(1 if failed else 0)
+          PY
+
+      - name: CHANGELOG.md must have a dated section for this version
+        # Dated, not merely present: "## [0.1.0] - unreleased" would otherwise
+        # pass and end up as the body of the GitHub release. Requiring the date
+        # makes running scripts/bump_version.py mandatory rather than optional.
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME#v}"
+          if ! grep -qE "^## \[${TAG}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}" CHANGELOG.md; then
+            echo "::error file=CHANGELOG.md::no dated '## [${TAG}] - YYYY-MM-DD' section found. Run scripts/bump_version.py ${TAG}"
+            exit 1
+          fi
+
+      - name: CITATION.cff must be valid CFF 1.2.0
+        # This file is the only metadata source Zenodo has: it reads CITATION.cff
+        # only when no .zenodo.json exists, and this repository deliberately has
+        # none, because adding one would make Zenodo ignore CITATION.cff outright
+        # rather than merge the two.
+        run: |
+          pip install --quiet cffconvert
+          cffconvert --validate -i CITATION.cff
+
+  build:
+    # Runs for both entry points, so the rehearsal builds exactly what a tag
+    # would. Everything a release needs to be true is checked here, before a
+    # single byte reaches an index.
+    needs: [guard]
+    # `guard` is skipped on workflow_dispatch, and a skipped dependency would
+    # otherwise skip this job too.
+    if: always() && (needs.guard.result == 'success' || needs.guard.result == 'skipped')
+    runs-on: ubuntu-latest
+    env:
+      # Job-wide rather than on the import step alone: npe2 loads the plugin
+      # too, so every step below that touches Qt needs it.
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # A hosted runner has no Qt system libraries at all, and Qt needs xcb/EGL
+      # before it can load even the offscreen platform plugin. The wheel smoke
+      # test below imports the widget, so without this the whole release stops at
+      # `ImportError: libEGL.so.1`.
+      - name: Install Qt system libraries
+        uses: tlambert03/setup-qt-libs@v1
+
+      - name: Install build tooling
+        run: |
+          python -m pip install --upgrade pip
+          pip install build twine check-manifest
+
+      - name: Work out which ref the README assets should point at
+        # A tag for a release, so the description page keeps showing the image
+        # that release shipped with. The commit sha for a rehearsal, which has
+        # no tag to point at.
+        id: asset-ref
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "ref=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "fatal=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+            echo "fatal=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Pin the README's asset URLs
+        run: python scripts/pin_readme_assets.py --ref "${{ steps.asset-ref.outputs.ref }}"
+
+      - name: Build sdist and wheel
+        run: python -m build
+
+      - name: The pinned asset URLs must resolve
+        # Fatal on a tag: a release whose description page shows a broken image
+        # cannot be fixed, because PyPI will not accept a re-upload of the same
+        # version. Warn only on a rehearsal, where the repository may still be
+        # private and raw.githubusercontent answers 404 for that reason alone.
+        run: |
+          set -u
+          failed=0
+          while read -r url; do
+            code="$(curl -s -o /dev/null -w '%{http_code}' -I -L "$url")"
+            echo "$code $url"
+            if [ "$code" != "200" ]; then
+              if [ "${{ steps.asset-ref.outputs.fatal }}" = "true" ]; then
+                echo "::error::asset URL did not answer 200: $url"
+                failed=1
+              else
+                echo "::warning::asset URL did not answer 200: $url"
+              fi
+            fi
+          done < <(python scripts/pin_readme_assets.py --ref "${{ steps.asset-ref.outputs.ref }}" --check | grep '^https://')
+          test "$failed" = "0"
+
+      - name: Confirm the built sdist carries the pinned URLs
+        # Read with tarfile rather than `tar --wildcards`, which is a GNU
+        # extension the runner happens to have and macOS does not.
+        env:
+          ASSET_REF: ${{ steps.asset-ref.outputs.ref }}
+        run: |
+          python - <<'PY'
+          import glob, os, tarfile
+          want = f"raw.githubusercontent.com/N-Friederich/napari-nd2/{os.environ['ASSET_REF']}/docs/"
+          (sdist,) = glob.glob("dist/*.tar.gz")
+          with tarfile.open(sdist) as archive:
+              (name,) = [n for n in archive.getnames() if n.endswith("/README.md")]
+              text = archive.extractfile(name).read().decode()
+          assert want in text, f"sdist README does not point at {os.environ['ASSET_REF']}"
+          print(f"sdist README points at {os.environ['ASSET_REF']}")
+          PY
+
+
+      - name: The long description must point at nothing relative
+        # twine check validates that the Markdown renders, not where its targets
+        # point. A relative image path builds cleanly and is a broken image on
+        # the PyPI page for good.
+        run: python scripts/check_long_description.py dist
+
+      - name: Put the README back
+        run: |
+          git checkout -- README.md
+          git diff --exit-code -- README.md
+
+      - name: Check the README renders on PyPI
+        # twine check validates the long description and its content type, and
+        # nothing else: not the license, classifiers or dependencies. Those are
+        # setuptools' job at build time, above.
+        run: twine check --strict dist/*
+
+      - name: Check the sdist matches the repository
+        run: check-manifest
+
+      - name: The wheel and the sdist must both carry the manifest
+        # napari finds this plugin through the napari.manifest entry point and
+        # the napari.yaml it points at. A wheel missing either installs cleanly
+        # and then does nothing at all, which is the failure mode worth catching
+        # before it is on PyPI for good.
+        run: |
+          set -euo pipefail
+          unzip -l dist/*.whl | grep -q 'napari_nd2/napari.yaml'
+          unzip -p dist/*.whl '*.dist-info/entry_points.txt' | grep -q '\[napari.manifest\]'
+          tar tzf dist/*.tar.gz | grep -q 'napari_nd2/napari.yaml'
+          echo "manifest present in both distributions"
+
+      - name: Verify the built wheel
+        # Shared with ci.yml, so a rehearsal on a pull request and the release
+        # itself run the same check rather than two copies that drift apart.
+        uses: ./.github/actions/verify-wheel
+        with:
+          list-plugin: "true"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  testpypi:
+    # The rehearsal. Manual runs only, so a tag never reaches TestPyPI and a
+    # rehearsal never reaches PyPI.
+    if: github.event_name == 'workflow_dispatch'
+    needs: [build]
+    runs-on: ubuntu-latest
+    environment: testpypi
+    permissions:
+      # Mandatory for Trusted Publishing, and deliberately at job level: granting
+      # it workflow-wide would hand the token to every job here.
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish to TestPyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          # Rehearsal only. TestPyPI burns a version exactly like PyPI does, so
+          # without this a second rehearsal of the same version fails forever --
+          # which is precisely when you want to rehearse again. The real PyPI
+          # job below deliberately does not set it: there, a version already
+          # present is a mistake worth stopping for.
+          skip-existing: true
+
+  pypi:
+    # The EVENT as well as the ref. `workflow_dispatch` can be started on any ref
+    # the repository has, tags included, so a gate reading `github.ref` alone
+    # would let a rehearsal run by hand on `v0.1.0` upload 0.1.0 to the real
+    # PyPI. Only a tag PUSH publishes.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [build]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      # No API token anywhere: the upload authenticates with a short-lived OIDC
+      # token from GitHub, against a publisher registered on pypi.org. There is
+      # no long-lived secret to leak or rotate. PEP 740 attestations are on by
+      # default and depend on this -- adding a `password:` would silently turn
+      # them off.
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    # Deliberately after PyPI, never beside it. Zenodo archives on the GitHub
+    # release event and a Zenodo record cannot be deleted, so the release must
+    # not exist if the upload failed. `needs: [pypi]` with no status function in
+    # the condition is what enforces that: a failed, skipped or cancelled `pypi`
+    # skips this job.
+    #
+    # The event is checked here for the same reason as on `pypi` above: a run
+    # started by hand on a v* tag would otherwise create the real release, which
+    # cannot be taken back.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [pypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Take this version's section out of the changelog
+        # The release body should be what changed, not a pointer to where that
+        # is written down.
+        run: |
+          python - <<'PY' > release-notes.md
+          import os, pathlib, re
+          version = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          text = pathlib.Path("CHANGELOG.md").read_text()
+          # From this version's heading up to the next one, whatever it is.
+          match = re.search(
+              rf"^## \[{re.escape(version)}\].*?$(.*?)(?=^## |\Z)",
+              text,
+              re.M | re.S,
+          )
+          print((match.group(1) if match else "").strip() or f"See CHANGELOG.md for {version}.")
+          PY
+          cat release-notes.md
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME"
+          --title "$GITHUB_REF_NAME"
+          --notes-file release-notes.md
+          dist/*
+
+  zenodo-rehearsal:
+    # Proves the Zenodo webhook fires on a release this workflow creates, without
+    # risking a real one. The tag is deliberately not v*, so it can never start
+    # the release path above. Delete it afterwards -- RELEASE.md says how.
+    if: github.event_name == 'workflow_dispatch' && inputs.zenodo_rehearsal
+    needs: [testpypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Create a throwaway release
+        # Not marked as a pre-release: Zenodo skips those, which would make the
+        # rehearsal prove nothing.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "rehearsal-${{ github.run_id }}"
+          --title "Zenodo webhook rehearsal ${{ github.run_id }}"
+          --notes "Throwaway release used to confirm the Zenodo webhook fires. Safe to delete."
+          --target "$GITHUB_SHA"
+          dist/*

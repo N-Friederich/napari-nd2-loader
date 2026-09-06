@@ -1,0 +1,237 @@
+[build-system]
+# 77.0.0 is where PEP 639 (`license` as an SPDX expression plus `license-files`)
+# landed, but 77.0.1 through 77.0.3 were same-week fixes to license-files
+# globbing. >=77.0.3 is the floor the Python Packaging User Guide recommends.
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "napari-nd2"
+version = "0.1.0"
+description = "Read Nikon ND2 files in napari, choosing channels, positions and memory strategy before loading"
+# The README's images are absolute raw.githubusercontent URLs pinned to the
+# commit that made them, because napari-hub renders this file with no
+# repository behind it. scripts/pin_readme_assets.py re-points them at the
+# release tag at build time, so a release's description page keeps showing the
+# images that release shipped with. Never point them at a branch: that pins
+# every past release to whatever main looks like later.
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = ["napari", "napari-plugin", "nd2", "nikon", "microscopy", "bioimaging", "imaging"]
+authors = [
+    # In the same order and spelling as CITATION.cff, which is the canonical list.
+    { name = "Nils Friederich" },
+    { name = "Philip Kohle" },
+    { name = "Mona Wellhäusser" },
+    { name = "Lennart Hilbert" },
+    { name = "Ralf Mikut" },
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: napari",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    # These drive the pyversions badge, which reads the `3.x` classifiers and
+    # nothing else, so they are exactly the versions CI passes on -- no bare
+    # `:: 3`, which would render as a version of its own. Keep them in step with
+    # requires-python above and with the CI matrix.
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Topic :: Scientific/Engineering :: Visualization",
+]
+
+# No "License ::" classifier: the SPDX `license` field above supersedes it under
+# PEP 639, and declaring both is an error for modern setuptools.
+# Lower bounds only, never an upper cap: a cap on a library this plugin merely
+# rides along with would make the plugin the reason someone cannot upgrade napari.
+# napari's best-practices page is explicit that no Qt binding and no `napari[all]`
+# may appear here -- "Avoid including any form of Qt in your plugin's
+# dependencies!" -- and endorses qtpy instead:
+# https://napari.org/stable/plugins/building_a_plugin/best_practices.html
+# That page says nothing either way about declaring `napari` itself, so the
+# reason it is listed is this repo's own: _widget.py and _viewer_hooks.py import
+# napari at module scope at runtime, not merely for type annotations.
+# Each floor below is one that something already enforces at install time; they
+# are written out so the constraint is visible rather than inherited silently.
+dependencies = [
+    # Exercised down to 0.9.0: the suite and a real-file check pass on 0.9.0,
+    # 0.10.0, 0.10.4, 0.11.0 and 0.11.3.
+    "nd2>=0.9.0",
+    "numpy>=1.24.2",
+    # 0.7.0 is the floor: it tiles oversized 2D textures and exposes layer units,
+    # both of which this plugin now relies on napari to handle. napari 0.7.0's own
+    # metadata is what sets the scipy, qtpy, psutil and numpy floors above and
+    # below; it demands scipy>=1.14.0 and qtpy>=2.4.0 regardless of what we say.
+    "napari>=0.7.0",
+    "scipy>=1.14.0",
+    "dask>=2021.10.0",
+    "psutil>=5.9.0",
+    # 2.4.0 via napari. The widget writes Qt6-style scoped enums
+    # (Qt.CheckState.Checked); qtpy still back-fills those on PyQt5, which napari
+    # 0.8.0 deprecated with removal announced for Q4 2026. After that the
+    # back-fill stops mattering and this floor is simply napari's.
+    "qtpy>=2.4.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/N-Friederich/napari-nd2"
+"Source Code" = "https://github.com/N-Friederich/napari-nd2"
+"Bug Tracker" = "https://github.com/N-Friederich/napari-nd2/issues"
+"User Support" = "https://github.com/N-Friederich/napari-nd2/issues"
+Changelog = "https://github.com/N-Friederich/napari-nd2/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+# Files written by the JPEG2000-era acquisition software need imagecodecs to
+# decompress. nd2 gates that behind its own `legacy` extra, so this forwards to
+# it rather than naming imagecodecs directly -- nd2 raises the required
+# imagecodecs version per Python version, and duplicating that table here would
+# go stale.
+legacy = ["nd2[legacy]>=0.9.0"]
+testing = [
+    "pytest",
+    "pytest-qt",
+    "pytest-cov",
+    # PyQt6, not PyQt5: napari 0.8 deprecates PyQt5 with removal planned for
+    # autumn 2026, and `pip install "napari[all]"` already resolves to PyQt6.
+    "PyQt6",
+    "ruff==0.15.7",
+    "pre-commit",
+]
+
+[project.entry-points."napari.manifest"]
+napari-nd2 = "napari_nd2:napari.yaml"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["napari_nd2*"]
+
+[tool.setuptools.package-data]
+napari_nd2 = ["napari.yaml"]
+
+[tool.check-manifest]
+# docs/ is pruned from the sdist on purpose -- see the comment in MANIFEST.in.
+# Without this, check-manifest reports the pruned files as an omission and the
+# CI build job fails on a difference that is intended.
+ignore = [
+    "docs",
+    "docs/**",
+    "scripts",
+    "scripts/**",
+    ".deslop-allowlist",
+    # Fetched on demand by scripts/download_samples.py and never committed.
+    ".data",
+    ".data/**",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# importlib, so a run always imports the *installed* napari_nd2 rather than a
+# directory that happens to sit beside the tests. CI installs the built wheel
+# and runs from outside the checkout; this is here so a local run resolves
+# imports the same way instead of only behaving on the runner.
+#
+# Coverage is deliberately not in addopts. Only one CI cell measures coverage,
+# and `pytest` on the other seven should be exactly that. Locally, ask for it:
+#     pytest --cov=napari_nd2 --cov-report=term-missing
+addopts = "--import-mode=importlib"
+filterwarnings = [
+    # psygnal raises during garbage collection of a napari 0.7.x ViewerModel;
+    # pytest surfaces that as PytestUnraisableExceptionWarning. Upstream bug, not
+    # ours, and absent on napari 0.8.0 -- so this is scoped to the exact warning
+    # rather than silencing unraisables in general.
+    "default::pytest.PytestUnraisableExceptionWarning",
+]
+
+[tool.coverage.run]
+branch = true
+# source_pkgs, not source: `source` is a path resolved against the working
+# directory, and the suite runs from outside the checkout against the installed
+# wheel, where no such directory exists. A package name is resolved by import,
+# so it finds the copy actually under test -- and it is also what makes the XML
+# report name the repository root as <source> with `napari_nd2/...` filenames,
+# which is the form Codecov can line up against a diff.
+source_pkgs = ["napari_nd2"]
+# The suite runs against the installed wheel, so the data comes back with
+# site-packages paths. parallel writes one file per run and defers the naming
+# until `coverage combine`, which is the step that applies [tool.coverage.paths]
+# -- without it the mapping below never runs and Codecov gets absolute runner
+# paths it cannot match against the diff.
+parallel = true
+
+[tool.coverage.paths]
+# First entry wins as the canonical name, so both the checkout and the installed
+# copy are reported as `napari_nd2/...`, relative to the repository root.
+source = ["napari_nd2/", "*/site-packages/napari_nd2/"]
+
+[tool.coverage.report]
+# Two points below the achieved 94%, so an unrelated change does not fail the
+# build while a real drop in coverage still does.
+fail_under = 92
+show_missing = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+]
+
+[tool.ruff]
+line-length = 120
+indent-width = 4
+# Matches requires-python; ruff will not suggest syntax older Pythons reject.
+target-version = "py311"
+extend-exclude = ["build", "dist"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+    "I",    # import sorting
+    "B",    # bugbear
+    "UP",   # pyupgrade
+    "C4",   # comprehensions
+    "SIM",  # simplifications
+    "PTH",  # prefer pathlib over os.path
+    "RUF",  # ruff's own rules
+    "NPY",  # numpy-specific
+    "ARG",  # unused arguments
+    "D",    # docstrings
+]
+
+[tool.ruff.lint.per-file-ignores]
+# The widget's user-facing strings use real typography -- "0.046 × 0.046 µm",
+# not "0.046 x 0.046 um". RUF001 flags those characters as confusable, which is
+# the right default for identifiers and the wrong one for display text.
+"napari_nd2/_widget.py" = ["RUF001"]
+# Tests do not need module/class/function docstrings, and their stand-ins for
+# napari and nd2 must keep the real signatures whether or not every parameter is
+# read -- which is exactly what ARG flags.
+"tests/**" = ["D", "ARG"]
+# A standalone recording script, not library API. It carries a full module
+# docstring and documents everything non-obvious; requiring one on click() would
+# only produce "Click."
+"docs/**" = ["D100", "D101", "D102", "D103", "D107"]
+
+[tool.ruff.lint.isort]
+case-sensitive = true
+length-sort = true
+
+[tool.ruff.lint.pycodestyle]
+max-doc-length = 120
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.format]
+quote-style = "double"
+docstring-code-format = true
+skip-magic-trailing-comma = false
+indent-style = "space"
+line-ending = "auto"

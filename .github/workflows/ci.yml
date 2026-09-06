@@ -1,0 +1,330 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# A new push to a branch makes the in-flight run for that branch pointless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[testing]"
+
+      # pre-commit runs the same ruff version and the same hooks as a local
+      # commit does, so a clean commit means a clean lint job.
+      - name: pre-commit
+        run: pre-commit run --all-files --show-diff-on-failure
+
+  test:
+    name: ${{ matrix.os }} py${{ matrix.python-version }} napari-${{ matrix.napari }}${{ matrix.qt-binding && format(' {0}', matrix.qt-binding) || '' }}
+    runs-on: ${{ matrix.os }}
+    # Windows runners default to PowerShell. One shell everywhere keeps the
+    # `$(ls dist/*.whl)` and `$GITHUB_WORKSPACE` forms below working on all three.
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        # Ubuntu carries the full sweep: every supported Python against both the
+        # declared napari floor and whatever is current. Those two are different
+        # majors with different rendering paths, so testing only one would leave
+        # half the supported range unexercised.
+        os: [ubuntu-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+        napari: [minimum, latest]
+        include:
+          # macOS and Windows differ in Qt and filesystem behaviour, not in how
+          # napari versions behave, so one current combination each catches
+          # platform problems without tripling the matrix.
+          - os: macos-latest
+            python-version: "3.13"
+            napari: latest
+          - os: windows-latest
+            python-version: "3.13"
+            napari: latest
+          # An include whose matrix keys match an existing combination and only
+          # adds keys is merged into that combination rather than becoming a job
+          # of its own, so this is the ubuntu/3.12/latest cell, not a ninth one.
+          # qtpy hides binding differences until it does not, so exactly one cell
+          # runs PySide6 and the rest PyQt6. That same cell measures coverage,
+          # which does not depend on the binding.
+          - os: ubuntu-latest
+            python-version: "3.12"
+            napari: latest
+            qt-binding: PySide6
+            coverage: true
+    env:
+      QT_QPA_PLATFORM: offscreen
+      # The suite must import the installed wheel, never the checkout sitting
+      # beside it. tests/conftest.py fails the session loudly if it does not.
+      NAPARI_ND2_REQUIRE_WHEEL: "1"
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      # Qt needs xcb/EGL system libraries before it can load even the offscreen
+      # platform plugin. Linux only, a no-op on macOS and Windows. v1 is the
+      # newest major and still declares node20, so the runner prints a
+      # deprecation warning for it -- a warning, not a failure.
+      - name: Install Qt system libraries
+        uses: tlambert03/setup-qt-libs@v1
+
+      - name: Build the wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel
+
+      - name: Install the wheel and its test extra
+        # The wheel, not `pip install -e .`: what CI exercises is the artifact
+        # that would be published, not the tree that produced it.
+        run: pip install "$(ls dist/*.whl)[testing]"
+
+      - name: Pin napari to the declared minimum
+        if: matrix.napari == 'minimum'
+        run: pip install "napari==0.7.0"
+
+      - name: Swap the Qt binding
+        if: matrix.qt-binding == 'PySide6'
+        run: |
+          pip uninstall -y PyQt6
+          pip install PySide6
+
+      - name: Report the resolved environment
+        run: >
+          python -c "import napari, nd2, numpy, qtpy;
+          print('napari', napari.__version__);
+          print('nd2', nd2.__version__);
+          print('numpy', numpy.__version__);
+          print('qtpy', qtpy.API_NAME, qtpy.QT_VERSION)"
+
+      - name: Cache the ND2 sample
+        # Keyed on the file's own SHA-256, which scripts/download_samples.py
+        # verifies before renaming it into place. A new sample changes the key,
+        # so a stale cache can never satisfy a run that wants a different file.
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.data/napari-nd2
+          key: nd2-sample-ab054970ac2872e2
+
+      - name: Fetch the ND2 sample
+        # Everything that needs a real ND2 is opt-in on the file being present:
+        # the truncation guard, the lazy-array mode, the reader's ground-truth
+        # comparisons against nd2, and the Windows locking checks. With the
+        # sample absent, sabotaging guard_blocks to a no-op and emptying
+        # LAZY_KWARGS both leave the suite entirely green.
+        #
+        # The script verifies size and SHA-256 and skips a file already in place,
+        # so this is a no-op on a cache hit.
+        working-directory: ${{ github.workspace }}
+        run: python scripts/download_samples.py
+
+      - name: The sample the gated tests need is on disk
+        # A precondition, not a coverage check: it runs before pytest and counts
+        # nothing that happened. A cache that restored something unusable, or a
+        # download that quietly failed, would turn every gated test into a silent
+        # skip and leave the run green.
+        working-directory: ${{ github.workspace }}
+        run: >
+          python -c "import pathlib, sys;
+          found = sorted(pathlib.Path('.data/napari-nd2').glob('*.nd2'));
+          print('samples:', [p.name for p in found]);
+          sys.exit(0 if found else 'the ND2 sample is missing, so the real-file tests would skip')"
+
+      - name: Test
+        if: matrix.coverage != true
+        # From the temp directory, so the checkout is not on sys.path and the
+        # installed wheel is what gets imported. Only one cell measures coverage,
+        # because eight measurements of it would say the same thing.
+        working-directory: ${{ runner.temp }}
+        run: pytest "$GITHUB_WORKSPACE/tests" --import-mode=importlib
+
+      - name: Test, with coverage
+        if: matrix.coverage == true
+        working-directory: ${{ runner.temp }}
+        env:
+          # coverage.py reads its configuration from the working directory, and
+          # that is deliberately not the checkout. Without this it never sees
+          # pyproject at all: no branch coverage, and none of the path mapping
+          # the report below depends on.
+          COVERAGE_RCFILE: ${{ github.workspace }}/pyproject.toml
+        run: pytest "$GITHUB_WORKSPACE/tests" --import-mode=importlib --cov=napari_nd2 --cov-report=
+
+      - name: Combine coverage and write the XML
+        if: matrix.coverage == true
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          # The data was written beside the tests, in the temp directory.
+          # `combine` only picks up parallel-suffixed files and pytest-cov leaves
+          # a plain `.coverage`, so whatever is there is renamed into that shape.
+          # combine is also the step that applies [tool.coverage.paths]. Skipping
+          # it leaves the runner's site-packages paths in the report, which
+          # Codecov cannot line up against the diff.
+          data=("$RUNNER_TEMP"/.coverage*)
+          if [ ${#data[@]} -eq 0 ]; then
+            echo "::error::the test step wrote no coverage data"
+            exit 1
+          fi
+          i=0
+          for f in "${data[@]}"; do
+            mv "$f" ".coverage.ci-$i"
+            i=$((i + 1))
+          done
+          coverage combine
+          coverage xml -o coverage.xml
+
+      - name: The coverage XML must describe this repository
+        if: matrix.coverage == true
+        # Checked by reading the file, not by trusting the steps above. A path
+        # mapping that did not apply leaves the runner's site-packages paths in
+        # the report, and Codecov shows that as a silently empty coverage report
+        # rather than as an error.
+        run: |
+          python - <<'PY'
+          import os
+          import pathlib
+          import sys
+          import xml.etree.ElementTree as ET
+
+          report = pathlib.Path("coverage.xml")
+          if not report.exists() or report.stat().st_size == 0:
+              sys.exit("::error::coverage.xml is missing or empty")
+
+          root = ET.parse(report).getroot()
+          sources = [pathlib.Path(node.text).resolve() for node in root.iter("source")]
+          names = sorted(node.get("filename") for node in root.iter("class"))
+          workspace = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+
+          print("source:", *sources)
+          print("files:", *names)
+          print("line-rate:", root.get("line-rate"), " branch-rate:", root.get("branch-rate"))
+
+          if workspace not in sources:
+              sys.exit(f"::error::<source> is {sources}, not the repository root {workspace}")
+          if not any(name.startswith("napari_nd2/") for name in names):
+              sys.exit("::error::no repo-relative napari_nd2/ filenames -- the [tool.coverage.paths] mapping did not apply")
+          if root.get("branch-rate") in {None, "0"}:
+              sys.exit("::error::no branch coverage in the report -- COVERAGE_RCFILE did not reach coverage.py")
+          print("uploading coverage from this cell")
+          PY
+          head -10 coverage.xml
+
+      - name: Upload coverage to Codecov
+        if: matrix.coverage == true
+        uses: codecov/codecov-action@v6
+        with:
+          files: coverage.xml
+          token: ${{ secrets.CODECOV_TOKEN }}
+          # Stays false: the token does not exist until the repository is public
+          # and linked on codecov.io, and a missing coverage upload must never
+          # be the reason a green test run reports failure.
+          fail_ci_if_error: false
+
+  build:
+    # The release rehearsal: everything the release workflow will do apart from
+    # the upload, on every pull request, so a packaging break surfaces here
+    # rather than against a tag that cannot be taken back.
+    runs-on: ubuntu-latest
+    env:
+      # Job-wide rather than on the import step alone: npe2 loads the plugin
+      # too, so every step below that touches Qt needs it.
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      # A hosted runner has no Qt system libraries at all, and Qt needs xcb/EGL
+      # before it can load even the offscreen platform plugin. Without this the
+      # smoke import below dies on `ImportError: libEGL.so.1`.
+      - name: Install Qt system libraries
+        uses: tlambert03/setup-qt-libs@v1
+
+      - name: Install build tooling
+        run: |
+          python -m pip install --upgrade pip
+          pip install build twine check-manifest
+
+      - name: Pin the README's asset URLs to this commit
+        # The working-tree change is undone by "Put the README back" below.
+        run: python scripts/pin_readme_assets.py --ref "${{ github.sha }}"
+
+      - name: Build sdist and wheel
+        run: python -m build
+
+      - name: The pinned asset URLs must resolve
+        # Warn only here: the repository may still be private, in which case
+        # raw.githubusercontent answers 404 for reasons that have nothing to do
+        # with the README. The release workflow treats this as fatal.
+        continue-on-error: true
+        run: |
+          set -u
+          python scripts/pin_readme_assets.py --ref "${{ github.sha }}" --check \
+            | grep '^https://' \
+            | while read -r url; do
+                code="$(curl -s -o /dev/null -w '%{http_code}' -I -L "$url")"
+                echo "$code $url"
+                test "$code" = "200" || echo "::warning::asset URL did not answer 200: $url"
+              done
+
+
+      - name: The long description must point at nothing relative
+        # twine check validates that the Markdown renders, not where its targets
+        # point. A relative image path builds cleanly and is a broken image on
+        # the PyPI page for good.
+        run: python scripts/check_long_description.py dist
+
+      - name: Put the README back
+        # check-manifest compares the sdist against version control, and the
+        # release rehearsal is only honest against a clean tree.
+        run: |
+          git checkout -- README.md
+          git diff --exit-code -- README.md
+
+      - name: Check the metadata renders on PyPI
+        run: twine check --strict dist/*
+
+      - name: Check the sdist contains what it should
+        run: check-manifest --verbose
+
+      - name: Verify the built wheel
+        # Shared with release.yml, so the release rehearsal and the release run
+        # the same check rather than two copies that drift apart.
+        uses: ./.github/actions/verify-wheel
+
+      - name: Upload the distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          retention-days: 7

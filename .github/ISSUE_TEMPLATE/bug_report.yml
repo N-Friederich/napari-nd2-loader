@@ -1,0 +1,40 @@
+name: Something else is broken
+description: The widget, the scale toggle, resampling or the 2D/3D switch misbehaves
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happens
+    attributes:
+      label: What happens
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: message
+    attributes:
+      label: The message or traceback
+      description: Paste it as text rather than a screenshot so it can be searched.
+      render: shell
+
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: The output of `napari --info`, or the napari, napari-nd2, nd2 and Qt binding versions.
+      placeholder: napari 0.8.0, napari-nd2 0.1.0, nd2 0.11.3, PySide6 6.11.1, Windows 11
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: settings
+    attributes:
+      label: Which of these were on?
+      description: Only if they are relevant to what broke.
+      options:
+        - label: Use physical scale metadata (µm)
+        - label: Use Dask (lazy loading), forced on
+        - label: Use Dask, forced off
+        - label: Make isotropic
+        - label: Manual XYZ reshape
+        - label: The layer was in 3D view

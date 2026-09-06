@@ -1,0 +1,13 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Question about using the plugin
+    url: https://forum.image.sc/tag/napari
+    about: >-
+      Usage questions reach more people on the image.sc forum than in an issue.
+      Tag the post with napari, and mention napari-nd2 so it finds me.
+  - name: A file that nd2 itself cannot read
+    url: https://github.com/tlambert03/nd2/issues
+    about: >-
+      If `nd2.ND2File(path)` fails on its own, the problem is in the underlying
+      reader rather than in this plugin. Reporting it there fixes it for
+      everyone.
