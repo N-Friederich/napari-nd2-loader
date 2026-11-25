@@ -20,11 +20,11 @@ import pytest
 from napari.layers import Image
 from napari.components import ViewerModel
 
-import napari_nd2._widget as widget_module
-from napari_nd2 import _files, _settings
-from napari_nd2._files import user_rows, for_viewer
-from napari_nd2._widget import ND2ReaderWidget
-from napari_nd2._registry import METADATA_KEY, registry
+import napari_nd2_loader._widget as widget_module
+from napari_nd2_loader import _files, _settings
+from napari_nd2_loader._files import user_rows, for_viewer
+from napari_nd2_loader._widget import ND2ReaderWidget
+from napari_nd2_loader._registry import METADATA_KEY, registry
 
 from ._fakes import make_nd2_class, patch_nd2_file
 
@@ -502,7 +502,7 @@ class TestRollback:
 class TestTheListKnowsAboutEveryLoad:
     def test_a_scripted_open_makes_an_entry_without_the_dock(self, qtbot, monkeypatch) -> None:
         """The entry belongs to the viewer, so a drop with the dock closed counts."""
-        from napari_nd2._registry import tickets
+        from napari_nd2_loader._registry import tickets
 
         viewer = ViewerModel()
         load_id = "a-load"
@@ -738,7 +738,7 @@ class TestOneLayerCarriesOneLayersGraph:
     def _whole(self, positions=4, channels=4, depth=6):
         import dask.array as da
 
-        from napari_nd2._core import split_positions_channels
+        from napari_nd2_loader._core import split_positions_channels
 
         whole = da.zeros((positions, depth, channels, 8, 8), chunks=(1, 1, channels, 8, 8), dtype="uint16")
         by_position, _axes = split_positions_channels(whole, ["P", "Z", "C", "Y", "X"])
@@ -755,7 +755,7 @@ class TestOneLayerCarriesOneLayersGraph:
     def test_it_still_computes_the_same_pixels(self, qtbot, monkeypatch) -> None:
         import dask.array as da
 
-        from napari_nd2._core import split_positions_channels
+        from napari_nd2_loader._core import split_positions_channels
 
         base = np.arange(2 * 3 * 2 * 4 * 5, dtype=np.uint16).reshape(2, 3, 2, 4, 5)
         whole = da.from_array(base, chunks=(1, 1, 2, 4, 5))
@@ -768,7 +768,7 @@ class TestOneLayerCarriesOneLayersGraph:
                 )
 
     def test_anything_that_is_not_a_dask_array_comes_back_unchanged(self) -> None:
-        from napari_nd2._core import cull_graph
+        from napari_nd2_loader._core import cull_graph
 
         block = np.zeros((4, 4), np.uint16)
 
@@ -864,9 +864,6 @@ class TestTheDifferenceComparesWhatWasApplied:
         widget._update_into_napari()
         stored = viewer.layers[0].metadata["physical_scale"]
         assert stored[0] is None, "the case this is about"
-        widget._apply_scale_to_group(physical=True)
-        by_button = {c: tuple(float(v) for v in layer.scale) for c, layer in _by_channel(viewer).items()}
-        widget._apply_scale_to_group(physical=False)
 
         widget._units_physical_radio.setChecked(True)
         assert widget._current_plan().transform, "the panel offers the change"
@@ -876,16 +873,9 @@ class TestTheDifferenceComparesWhatWasApplied:
             assert tuple(float(v) for v in layer.scale) == (1.0, 2.0, 0.5, 0.5)
             assert layer.metadata[METADATA_KEY]["coordinate_mode"] == "physical"
             assert registry.recipe_of(viewer, layer).coordinate_mode == "physical"
-        by_update = {c: tuple(float(v) for v in layer.scale) for c, layer in _by_channel(viewer).items()}
-        assert by_update == by_button, "the two routes to microns drifted apart"
 
     def test_an_axis_the_file_never_measured_is_refused_whole_and_said(self, qtbot, monkeypatch) -> None:
-        """An uncalibrated SPATIAL axis is a real gap.
-
-        Applying microns to the rest would leave one axis in pixels and the others
-        in microns, which is a wrong geometry rather than a partial one, so the whole
-        group is refused and the refusal is said.
-        """
+        """An uncalibrated spatial axis blocks the switch before Update is even offered."""
         widget, viewer = _panel(qtbot, monkeypatch, axes_calibrated=(True, True, False))
         said: list[str] = []
         widget._notify = said.append
@@ -895,27 +885,21 @@ class TestTheDifferenceComparesWhatWasApplied:
         said.clear()
 
         widget._units_physical_radio.setChecked(True)
-        assert widget._current_plan().transform
-        widget._update_into_napari()
+        plan = widget._current_plan()
+        assert plan.blocked and "uncalibrated" in plan.blocked
+        assert plan.transform == (), "preview never offers an impossible rescale"
+        assert not widget._update_button.isEnabled()
 
-        assert said and "no calibration on every spatial axis" in said[0]
+        widget._update_into_napari()
+        assert said and "uncalibrated" in said[0]
         for layer in _by_channel(viewer).values():
             assert tuple(float(v) for v in layer.scale) == (1.0,) * layer.ndim
             assert layer.metadata[METADATA_KEY]["coordinate_mode"] == "pixel"
-            assert registry.recipe_of(viewer, layer).coordinate_mode == "pixel", (
-                "the recipe claimed a mode nothing applied"
-            )
-        assert widget._units_pixels_radio.isChecked(), "the panel kept showing a state it did not apply"
+            assert registry.recipe_of(viewer, layer).coordinate_mode == "pixel"
+        assert widget._units_pixels_radio.isChecked(), "programmatic refusal still snaps radio back to pixels"
 
     def test_an_add_in_the_same_press_lands_on_the_same_footing(self, qtbot, monkeypatch) -> None:
-        """The two halves of one press must not disagree about the coordinate mode.
-
-        `_prepare_selection` snaps the units back to pixels for a file with an
-        uncalibrated spatial axis and says why, so `coordinate_mode` reaches the
-        commit as "pixel" while the plan was computed for "physical". Half a
-        group in microns beside half in pixels is the thing the whole-group rule
-        exists to prevent, and a press that says it twice is not much better.
-        """
+        """On an uncalibrated file with a new channel ticked, add proceeds in pixels without offering transform."""
         widget, viewer = _panel(qtbot, monkeypatch, axes_calibrated=(True, True, False))
         said: list[str] = []
         widget._notify = said.append
@@ -926,7 +910,7 @@ class TestTheDifferenceComparesWhatWasApplied:
         widget._units_physical_radio.setChecked(True)
         _tick(widget, {0, 1, 2})
         plan = widget._current_plan()
-        assert plan.add and plan.transform, plan.summary()
+        assert plan.add and not plan.transform, plan.summary()
         widget._update_into_napari()
 
         assert len(said) == 1, said
@@ -946,7 +930,7 @@ class TestTheDifferenceComparesWhatWasApplied:
         stop refuses for a layer that does have a recipe. The way out is in the line
         under the disabled button, which is where it is read.
         """
-        from napari_nd2._registry import registry
+        from napari_nd2_loader._registry import registry
 
         widget, viewer = self._loaded(qtbot, monkeypatch)
         assert not widget._current_plan(), "with recipes, an unchanged selection changes nothing"
@@ -967,7 +951,7 @@ class TestTheDifferenceComparesWhatWasApplied:
 
     def test_and_the_stop_reads_no_file_and_moves_no_layer(self, qtbot, monkeypatch) -> None:
         """Zero file reads and zero viewer mutations, which is what a stop means."""
-        from napari_nd2._registry import registry
+        from napari_nd2_loader._registry import registry
 
         widget, viewer = self._loaded(qtbot, monkeypatch)
         for layer in viewer.layers:
@@ -991,7 +975,7 @@ class TestTheDifferenceComparesWhatWasApplied:
         assert said and "Nothing recorded how" in said[0], said
 
     def test_the_recipe_is_written_only_after_a_successful_apply(self, qtbot, monkeypatch) -> None:
-        from napari_nd2._registry import registry
+        from napari_nd2_loader._registry import registry
 
         widget, viewer = self._loaded(qtbot, monkeypatch)
         before = [registry.recipe_of(viewer, layer) for layer in viewer.layers]
@@ -1054,7 +1038,7 @@ class TestAnUpdateThatWouldNotFitAsksFirst:
         widget._update_button.click()
 
         assert asked, "it went ahead without asking"
-        assert "estimated additional peak" in asked[0], asked[0]
+        assert "more than now" in asked[0], asked[0]
         assert [id(layer) for layer in viewer.layers] == before, "Cancel still changed the viewer"
 
         # And the other answer to the same question.
@@ -1255,10 +1239,10 @@ class TestAnUpdateThatWouldNotFitAsksFirst:
         _tick(widget, {0, 1, 2})
 
         line = widget._update_preview_label.text()
-        assert "Estimated additional peak" in line, line
+        assert "While it runs napari needs up to" in line, line
         assert "at least" not in line, line
-        assert "at once" in line, line
-        assert "already in memory" in line, line
+        assert "Estimated from the image sizes, not measured" in line, line
+        assert "already loaded" in line, line
 
     def test_a_resample_is_counted_at_the_shape_it_will_produce(self, qtbot, monkeypatch) -> None:
         """Two resample settings rather than one against none.
@@ -1448,7 +1432,7 @@ class TestResamplingIsEagerOnly:
 
         strategy = widget.resolve_strategy()
         assert strategy.mode == "eager"
-        assert "only applied to an eager read" in strategy.reason
+        assert "resizing needs the whole stack in memory" in strategy.reason
 
     def test_and_that_eager_load_goes_through_the_memory_check(self, qtbot, monkeypatch) -> None:
         """Auto reaching eager by this door must not walk past Auto's own rule.
@@ -1469,7 +1453,7 @@ class TestResamplingIsEagerOnly:
 
     def test_a_load_that_resolved_lazy_records_no_resample(self, qtbot, monkeypatch) -> None:
         """The recipe must describe what happened, not what a radio was set to."""
-        from napari_nd2._registry import registry
+        from napari_nd2_loader._registry import registry
 
         widget, viewer = _panel(qtbot, monkeypatch)
         widget._memory_lazy_radio.setChecked(True)
@@ -1520,7 +1504,7 @@ class TestAutoIsOneDecisionPerLoadAndNotOnePerPress:
         self._positions(widget, {0})
         widget._update_into_napari()
         assert widget.resolve_strategy().mode == "eager"
-        assert "the answer it gave when these layers were loaded" in widget._strategy_label.text()
+        assert "keeps what it chose when these layers were loaded" in widget._strategy_label.text()
 
         self._positions(widget, {0, 2})
         widget._update_into_napari()
@@ -1600,7 +1584,7 @@ class TestAutoIsOneDecisionPerLoadAndNotOnePerPress:
         monkeypatch.setattr(widget_module, "available_ram_bytes", lambda: None)
 
         assert widget.resolve_strategy().mode == "lazy"
-        assert "free memory unknown" in widget.resolve_strategy().reason
+        assert "free memory could not be read" in widget.resolve_strategy().reason
 
     def test_a_remembered_lazy_answer_stands_whatever_the_reading(self, qtbot, monkeypatch) -> None:
         """Lazy cannot exhaust anything, so there is nothing to guard it against."""
@@ -1615,7 +1599,7 @@ class TestAutoIsOneDecisionPerLoadAndNotOnePerPress:
         monkeypatch.setattr(widget_module, "available_ram_bytes", lambda: 1 << 40)
 
         assert widget.resolve_strategy().mode == "lazy"
-        assert "the answer it gave" in widget.resolve_strategy().reason
+        assert "keeps what it chose when these layers were loaded" in widget.resolve_strategy().reason
 
 
 class TestTheAnswerIsReadOffTheLayersThisPluginBuilt:
@@ -1651,7 +1635,7 @@ class TestTheAnswerIsReadOffTheLayersThisPluginBuilt:
         monkeypatch.setattr(widget_module, "available_ram_bytes", lambda: 1 << 40)
 
         assert widget.resolve_strategy().mode == "lazy", widget.resolve_strategy().reason
-        assert "the answer it gave" in widget.resolve_strategy().reason
+        assert "keeps what it chose when these layers were loaded" in widget.resolve_strategy().reason
 
 
 class TestTheAnswerIsReadOffWhatThePressLeftBehind:
@@ -1776,17 +1760,14 @@ class TestWhatThePressReportsOnEveryExit:
         assert widget._entry().resolved_memory == "lazy", "the raising notification skipped the write"
 
     def test_a_press_that_removed_a_layer_does_not_say_nothing_was_changed(self, qtbot, monkeypatch) -> None:
-        """A remove beside a transform prepares nothing.
-
-        `_prepare_selection` is never called and never snaps the units, so the refusal
-        fires after the layer is already gone. It is not the only sentence the press
-        owes, and it cannot be the one that says nothing was changed.
-        """
-        widget, viewer = _panel(qtbot, monkeypatch, axes_calibrated=(True, True, False))
+        """A remove beside a commit-refused transform must report the removal, not 'Nothing was changed'."""
+        widget, viewer = _panel(qtbot, monkeypatch)
         said: list[str] = []
         widget._notify = said.append
         _tick(widget, {0, 1, 2})
         widget._update_into_napari()
+        # Corrupt one staying layer's stored physical_scale after loading so commit refuses the transform.
+        _by_channel(viewer)[0].metadata["physical_scale"] = (2.0, 0.5)
         said.clear()
 
         widget._units_physical_radio.setChecked(True)
@@ -1837,17 +1818,18 @@ class TestWhatThePressReportsOnEveryExit:
         A press whose only remaining work is refused has not gone through. The same
         rule as a short read.
         """
-        widget, viewer = _panel(qtbot, monkeypatch, axes_calibrated=(True, True, False))
+        widget, viewer = _panel(qtbot, monkeypatch)
         said: list[str] = []
         widget._notify = said.append
         _tick(widget, {0, 1})
         widget._update_into_napari()
+        _by_channel(viewer)[0].metadata["physical_scale"] = (2.0, 0.5)
         said.clear()
 
         widget._units_physical_radio.setChecked(True)
         plan = widget._current_plan()
         assert plan.transform and not plan.add and not plan.remove, plan.summary()
-        outcome = widget._commit_update(
+        outcome, _added, _rescaled = widget._commit_update(
             widget._entry(), plan, [], "physical", widget._entry().loaded_pairs(viewer), widget._entry().generation
         )
 
@@ -1922,7 +1904,7 @@ def test_a_headless_refusal_reaches_the_log(qtbot, monkeypatch, caplog) -> None:
 
     widget, _viewer = _panel(qtbot, monkeypatch)
 
-    with caplog.at_level(logging.INFO, logger="napari_nd2"):
+    with caplog.at_level(logging.INFO, logger="napari_nd2_loader"):
         # The real method. The panel fixture replaces it, which is how a test
         # reads what was said, and it is the method itself under test here.
         ND2ReaderWidget._notify(widget, "nothing was updated, and here is why")
@@ -1939,7 +1921,7 @@ class TestWhatIsRecordedIsWhatWasBuilt:
     """
 
     def test_a_fallback_to_eager_is_recorded_as_eager(self, qtbot, monkeypatch) -> None:
-        from napari_nd2._registry import registry
+        from napari_nd2_loader._registry import registry
 
         widget, viewer = _panel(qtbot, monkeypatch)
         widget._memory_lazy_radio.setChecked(True)
@@ -2208,7 +2190,7 @@ class TestTheWayOutIsWhereItCanBeRead:
         assert not widget._update_button.isEnabled()
         text = widget._update_preview_label.text()
         assert "Delete" in text, text
-        assert "would be reloaded or rescaled with them" in text, text
+        assert "would be reloaded or rescaled with it" in text, text
 
     def test_the_preview_follows_a_deletion_that_has_nothing_to_do_with_a_conflict(self, qtbot, monkeypatch) -> None:
         """The panel listens to the layer list, so a deletion refreshes the preview.
@@ -2593,7 +2575,7 @@ class TestEveryModalThisPanelRaisesIsGuarded:
 
     def test_a_lazy_failure_raises_the_documented_exception_instead_of_hanging(self, qtbot, monkeypatch) -> None:
         """LazyUnavailableError is public and documented, so a headless lazy failure raises it."""
-        from napari_nd2._core import LazyUnavailableError
+        from napari_nd2_loader._core import LazyUnavailableError
 
         widget, _viewer = self._hidden(qtbot, monkeypatch)
         monkeypatch.setattr(
@@ -2605,7 +2587,7 @@ class TestEveryModalThisPanelRaisesIsGuarded:
         with pytest.raises(LazyUnavailableError) as raised:
             widget._confirm_eager_after_lazy_failure(1 << 20)
 
-        assert "could not be opened as a Dask array" in str(raised.value)
+        assert "could not be opened plane by plane" in str(raised.value)
 
     def test_removing_a_row_with_layers_refuses_instead_of_hanging(self, qtbot, monkeypatch) -> None:
         """The Remove button on every file row."""

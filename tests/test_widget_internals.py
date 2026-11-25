@@ -15,10 +15,10 @@ import pytest
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import QLabel, QFileDialog
 
-import napari_nd2._widget as widget_module
-from napari_nd2 import _settings
-from napari_nd2._core import absolute_path, channel_labels
-from napari_nd2._widget import (
+import napari_nd2_loader._widget as widget_module
+from napari_nd2_loader import _settings
+from napari_nd2_loader._core import absolute_path, channel_labels
+from napari_nd2_loader._widget import (
     ND2ReaderWidget,
     _joined,
     _format_voxel,
@@ -28,7 +28,7 @@ from napari_nd2._widget import (
     _safe_position_names,
     _dtype_from_attributes,
 )
-from napari_nd2._registry import METADATA_KEY
+from napari_nd2_loader._registry import METADATA_KEY
 
 from ._fakes import FakeViewer, make_nd2_class, patch_nd2_file
 
@@ -95,23 +95,38 @@ class TestChannelNames:
 
 
 class TestPositionNames:
-    """Positions live under ``fields_of_view`` or ``positions``, by version."""
+    """Positions come from XYPosLoop in experiment, with metadata fallback and 0-based index first."""
+
+    def test_reads_xy_pos_loop_experiment_points(self) -> None:
+        experiment = [
+            types.SimpleNamespace(
+                type="XYPosLoop",
+                parameters=types.SimpleNamespace(
+                    points=[
+                        types.SimpleNamespace(name="A1"),
+                        types.SimpleNamespace(name=None),
+                        types.SimpleNamespace(name="B2"),
+                    ]
+                ),
+            )
+        ]
+        assert _safe_position_names(None, 3, experiment=experiment) == ["pos0 \u00b7 A1", "pos1", "pos2 \u00b7 B2"]
 
     def test_reads_fields_of_view(self) -> None:
         metadata = types.SimpleNamespace(
             fields_of_view=[types.SimpleNamespace(name="well A1"), types.SimpleNamespace(name="well A2")]
         )
-        assert _safe_position_names(metadata, 2) == ["well A1", "well A2"]
+        assert _safe_position_names(metadata, 2) == ["pos0 \u00b7 well A1", "pos1 \u00b7 well A2"]
 
     def test_falls_back_to_positions(self) -> None:
         metadata = types.SimpleNamespace(fields_of_view=None, positions=[types.SimpleNamespace(name=None, label="P1")])
-        assert _safe_position_names(metadata, 1) == ["P1"]
+        assert _safe_position_names(metadata, 1) == ["pos0 \u00b7 P1"]
 
     def test_unnamed_positions_get_an_index(self) -> None:
         metadata = types.SimpleNamespace(
             fields_of_view=[types.SimpleNamespace(name=None, label=None), types.SimpleNamespace(name="B")]
         )
-        assert _safe_position_names(metadata, 2) == ["pos0", "B"]
+        assert _safe_position_names(metadata, 2) == ["pos0", "pos1 \u00b7 B"]
 
     def test_missing_metadata_yields_positional_names(self) -> None:
         assert _safe_position_names(None, 3) == ["pos0", "pos1", "pos2"]
@@ -235,10 +250,12 @@ class TestLoadingStrategy:
         mode, reason = strategy.mode, strategy.reason
         assert widget._memory_auto_radio.isChecked() is True
         assert mode == expected_mode
-        assert ("T axis" in reason) is because_of_t
+        assert ("time series" in reason) is because_of_t
         if because_of_t:
-            assert "because of the T axis" in reason
-            assert "Eager would need" in reason, "the line still says what the other choice would have cost"
+            assert "because this is a time series" in reason
+            assert "Loading it into memory would take" in reason, (
+                "the line still says what the other choice would have cost"
+            )
 
     def test_auto_chooses_lazy_when_the_selection_does_not_fit(self, qtbot, monkeypatch) -> None:
         widget = _widget(qtbot, monkeypatch, np.zeros((4, 32, 32), np.uint16), axes=("Z", "Y", "X"))
@@ -248,22 +265,22 @@ class TestLoadingStrategy:
         strategy = widget.resolve_strategy()
         mode, reason = strategy.mode, strategy.reason
         assert mode == "lazy"
-        assert reason.startswith("Auto: lazy (Dask).")
-        assert "Eager would need" in reason
-        assert "T axis" not in reason, "memory was the reason, and the line says which"
+        assert reason.startswith("Automatic will use a virtual stack.")
+        assert "Loading it into memory would take" in reason
+        assert "time series" not in reason, "memory was the reason, and the line says which"
 
     @pytest.mark.parametrize(
         ("radio", "expected_mode", "expected_texts"),
         [
-            ("_memory_lazy_radio", "lazy", ("Lazy (Dask):",)),
-            ("_memory_eager_radio", "eager", ("Eager:", "into RAM", "free)")),
-            ("_memory_auto_radio", "eager", ("Eager:", "into RAM", "free)")),
+            ("_memory_lazy_radio", "lazy", ("Virtual stack:",)),
+            ("_memory_eager_radio", "eager", ("Load into memory:", "free)")),
+            ("_memory_auto_radio", "eager", ("Automatic will load into memory:", "free)")),
         ],
     )
     def test_the_reason_matches_the_resolved_mode(
         self, qtbot, monkeypatch, radio, expected_mode, expected_texts
     ) -> None:
-        """An eager line says what goes into RAM and how much is free."""
+        """An in-memory line says what goes into memory and how much is free."""
         widget = _widget(qtbot, monkeypatch)
         widget.set_path("f.nd2")
         getattr(widget, radio).setChecked(True)
@@ -301,11 +318,11 @@ class TestLoadingStrategy:
 
         widget._update_result_shape_labels()
         assert widget.resolve_strategy().mode == "lazy"
-        assert widget._strategy_label.text().startswith("Auto: lazy")
+        assert widget._strategy_label.text().startswith("Automatic will use a virtual stack")
 
         widget._channel_checkboxes[1].setChecked(False)
         assert widget.resolve_strategy().mode == "eager"
-        assert widget._strategy_label.text().startswith("Eager:")
+        assert widget._strategy_label.text().startswith("Automatic will load into memory:")
         assert widget._resample_box.isEnabled() is True
 
     def test_forced_eager_beyond_ram_is_flagged(self, qtbot, monkeypatch) -> None:
@@ -358,10 +375,10 @@ class TestBrowse:
         # What set_path stores: absolute on this platform, so with a drive letter
         # and backslashes on Windows.
         assert widget._file_edit.text() == absolute_path("/data/chosen.nd2")
-        # The whole axis line, not just one axis: this is the only place that
-        # pins what browsing puts on screen.
-        assert widget._axes_label.text().startswith("Z 4 · Y 16 · X 16")
-        assert "uint16" in widget._axes_label.text()
+        # Plain-English Fiji size line.
+        assert "16 \u00d7 16 pixels" in widget._axes_label.text()
+        assert "4 slices (Z)" in widget._axes_label.text()
+        assert "16-bit" in widget._axes_label.text()
 
     def test_a_hidden_panel_is_told_rather_than_shown_a_chooser(self, qtbot, monkeypatch) -> None:
         """A file chooser opened with no window behind it blocks a script for ever.
@@ -535,22 +552,35 @@ class TestMultipositionDefault:
         widget._set_all_positions(True)
         assert widget._selected_positions() == list(range(positions))
 
-    def test_grid_mode_is_left_entirely_to_the_user(self, qtbot, monkeypatch) -> None:
-        """The plugin configures nothing about grid mode, whatever it loads.
+    def test_several_positions_load_as_a_gallery(self, qtbot, monkeypatch) -> None:
+        """More than one position of a file in the viewer is a gallery by default.
 
-        napari indexes the whole layer list from zero, so a stride derived from
-        the layers one Load added tiles wrongly the moment anything else is in
-        the viewer.
+        Through napari's own grid, one composite per tile: the stride is the
+        number of channels loaded per position, negative so the tiles follow the
+        layer list from the top and position 0 is the first tile. No transform
+        is touched, so every coordinate later measured is still the file's.
         """
         widget = self._multi(qtbot, monkeypatch)
-        before = (widget.viewer.grid.enabled, widget.viewer.grid.stride)
+        assert widget.viewer.grid.enabled is False
         widget._set_all_positions(True)
         widget._set_all_channels(True)
         widget._memory_eager_radio.setChecked(True)
         widget._load_into_napari()
 
         assert len(widget.viewer.layers) == 6
-        assert (widget.viewer.grid.enabled, widget.viewer.grid.stride) == before
+        assert (widget.viewer.grid.enabled, widget.viewer.grid.stride) == (True, -2)
+        assert all(tuple(layer.scale) == (1.0, 1.0, 1.0) for layer in widget.viewer.layers)
+        assert "3 positions are shown side by side" in widget._layer_state_label.text()
+
+    def test_one_position_is_no_gallery(self, qtbot, monkeypatch) -> None:
+        widget = self._multi(qtbot, monkeypatch)
+        widget._set_all_channels(True)
+        widget._memory_eager_radio.setChecked(True)
+        widget._load_into_napari()
+
+        assert len(widget.viewer.layers) == 2
+        assert widget.viewer.grid.enabled is False
+        assert "side by side" not in widget._layer_state_label.text()
 
     def test_a_viewer_already_in_grid_mode_is_still_left_alone(self, qtbot, monkeypatch) -> None:
         widget = self._multi(qtbot, monkeypatch)
@@ -576,43 +606,22 @@ class TestMultipositionDefault:
 
         assert layer.scale == (1.0, 1.0, 1.0), "changing the setting must not retag existing layers"
 
-    def test_the_buttons_do_not_change_the_next_load(self, qtbot, monkeypatch) -> None:
-        widget = _widget(qtbot, monkeypatch, np.zeros((4, 8, 8), np.uint16))
-        widget.set_path("f.nd2")
-        widget._memory_eager_radio.setChecked(True)
-        widget._load_into_napari()
-        widget.viewer.layers.selection.append(widget.viewer.layers[0])
-
-        widget._apply_scale_to_group(physical=True)
-
-        assert widget._units_pixels_radio.isChecked() is True
-        widget._load_into_napari()
-        assert widget.viewer.layers[-1].scale == (1.0, 1.0, 1.0)
-
-    def test_the_segments_reflect_the_loaded_group(self, qtbot, monkeypatch) -> None:
-        """The control shows the state as well as flipping it."""
+    def test_the_state_line_reflects_the_loaded_group(self, qtbot, monkeypatch) -> None:
+        """The state line tracks the loaded group across an Update units switch."""
         widget = _widget(qtbot, monkeypatch, np.zeros((4, 8, 8), np.uint16))
         widget.set_path("f.nd2")
         widget._memory_eager_radio.setChecked(True)
         widget._load_into_napari()
 
-        # Load leaves the newest layer active, and that resolves the group.
         assert "1 layer, px" in widget._layer_state_label.text()
-        assert widget._unit_px_button.isChecked() is True
-        assert widget._unit_um_button.isChecked() is False
 
-        widget._apply_scale_to_group(physical=True)
+        widget._units_physical_radio.setChecked(True)
+        widget._update_into_napari()
 
         assert "1 layer, µm" in widget._layer_state_label.text()
-        assert widget._unit_um_button.isChecked() is True
-        assert widget._unit_px_button.isChecked() is False
 
-    def test_the_whole_group_flips_from_one_selected_layer(self, qtbot, monkeypatch) -> None:
-        """The reason the control is per group: 15 layers are one overlay.
-
-        Flipping only the selected layer would move it off the others, which is a
-        broken picture rather than a choice anyone made.
-        """
+    def test_the_whole_group_flips_together_through_update(self, qtbot, monkeypatch) -> None:
+        """Every layer of a file rescales together through Update."""
         widget = _widget(qtbot, monkeypatch, np.zeros((2, 4, 8, 8), np.uint16), axes=("C", "Z", "Y", "X"))
         widget.set_path("f.nd2")
         widget._set_all_channels(True)
@@ -621,23 +630,14 @@ class TestMultipositionDefault:
         assert len(widget.viewer.layers) == 2
 
         first, second = widget.viewer.layers
-        widget.viewer.layers.selection.clear()
-        widget.viewer.layers.selection.add(first)
-        widget.viewer.layers.selection.active = first
-        widget._apply_scale_to_group(physical=True)
+        widget._units_physical_radio.setChecked(True)
+        widget._update_into_napari()
 
-        assert tuple(first.scale) == tuple(second.scale), "both, from selecting one"
+        assert tuple(first.scale) == tuple(second.scale), "whole file moves together"
         assert "2 layers, all µm" in widget._layer_state_label.text()
-        assert widget._unit_um_button.isChecked() is True
 
     def test_a_hand_edited_layer_is_reported_as_hand_edited(self, qtbot, monkeypatch) -> None:
-        """The segment follows the recorded mode. The state line reports the edit.
-
-        The mode is recorded rather than read off the numbers, because a file
-        calibrated at exactly 1.0 um per voxel is indistinguishable from pixels.
-        A scale changed from the console is neither mode, so it is named
-        separately rather than folded into a count of microns and pixels.
-        """
+        """The mode is recorded rather than read off the numbers; a hand edit is named separately."""
         widget = _widget(qtbot, monkeypatch, np.zeros((2, 4, 8, 8), np.uint16), axes=("C", "Z", "Y", "X"))
         widget.set_path("f.nd2")
         widget._set_all_channels(True)
@@ -650,37 +650,28 @@ class TestMultipositionDefault:
 
         assert "1 changed by hand" in widget._layer_state_label.text()
         assert "all px" in widget._layer_state_label.text()
-        assert widget._unit_px_button.isChecked() is True
 
-    def test_nothing_loaded_lights_neither_and_says_so(self, qtbot, monkeypatch) -> None:
+    def test_nothing_loaded_says_so(self, qtbot, monkeypatch) -> None:
         widget = _widget(qtbot, monkeypatch, np.zeros((4, 8, 8), np.uint16))
         widget.set_path("f.nd2")
         widget.viewer.layers.selection.clear()
         widget._update_layer_state_label()
 
         assert widget._layer_state_label.text() == "No ND2 layers loaded."
-        assert widget._unit_um_button.isChecked() is False
-        assert widget._unit_px_button.isChecked() is False
 
     def test_a_foreign_selection_resolves_to_nothing(self, qtbot, monkeypatch) -> None:
-        """Selecting someone else's layer must not retag the whole last load."""
+        """Selecting someone else's layer reports a foreign selection in the state line."""
         from ._fakes import FakeLayer
 
         widget = _widget(qtbot, monkeypatch, np.zeros((4, 8, 8), np.uint16))
         widget.set_path("f.nd2")
         widget._memory_eager_radio.setChecked(True)
         widget._load_into_napari()
-        loaded = widget.viewer.layers[0]
 
         foreign = FakeLayer(np.zeros((4, 4), np.uint8), name="labels", scale=(1.0, 1.0))
         widget.viewer.layers.append(foreign)
         widget.viewer.layers.selection.select_only(foreign)
-        widget._apply_scale_to_group(physical=True)
 
-        assert tuple(loaded.scale) == (1.0, 1.0, 1.0), "the last load was left alone"
-
-        # The stand-in selection does not emit napari's changed event, so the
-        # line that follows the selection is refreshed by hand here.
         widget._update_layer_state_label()
         assert widget._layer_state_label.text() == "The selected layers were not loaded by this plugin."
 
@@ -758,13 +749,14 @@ class TestUnitsRefit:
         viewer.camera.angles = (-22.2, -41.8, 48.8)
         before = viewer.reset_view_calls
 
-        widget._apply_scale_to_group(physical=True)
+        widget._units_physical_radio.setChecked(True)
+        widget._update_into_napari()
 
         assert viewer.reset_view_calls == before + 1
         assert viewer.camera.angles == (-22.2, -41.8, 48.8), "orientation kept"
 
         # Applying the same direction again rescales nothing, so the view is left alone.
-        widget._apply_scale_to_group(physical=True)
+        widget._update_into_napari()
         assert viewer.reset_view_calls == before + 1, "nothing changed, so nothing moved"
 
     def test_refitting_does_not_touch_the_selection(self, qtbot, monkeypatch) -> None:
@@ -774,7 +766,8 @@ class TestUnitsRefit:
         before = list(viewer.layers.selection)
         active = viewer.layers.selection.active
 
-        widget._apply_scale_to_group(physical=True)
+        widget._units_physical_radio.setChecked(True)
+        widget._update_into_napari()
 
         assert list(viewer.layers.selection) == before
         assert viewer.layers.selection.active is active
@@ -939,9 +932,9 @@ class TestMemoryTexts:
         widget._memory_lazy_radio.setChecked(True)
 
         strategy = widget.resolve_strategy()
-        assert strategy.reason.startswith("Lazy (Dask):")
-        assert "read to load" in strategy.reason, "a lazy load still reads, and the line has to say so"
-        assert "each time the displayed plane changes" in strategy.reason
+        assert strategy.reason.startswith("Virtual stack:")
+        assert "read to open" in strategy.reason, "a virtual stack still reads, and the line has to say so"
+        assert "per plane shown" in strategy.reason
         assert strategy.plane_bytes < strategy.eager_bytes
         assert strategy.stack_bytes <= strategy.eager_bytes
 
@@ -954,24 +947,23 @@ class TestMemoryTexts:
 
         strategy = widget.resolve_strategy()
 
-        assert strategy.insert_bytes > 0, "a lazy load is not free"
+        assert strategy.insert_bytes > 0, "a virtual stack is not free"
         assert widget._format_bytes(strategy.insert_bytes) in strategy.reason
         assert widget._format_bytes(strategy.insert_bytes) in widget._summary_text(strategy)
-        assert "lazy (Dask)" in widget._summary_label.text(), "the summary names the mode as well"
+        assert "virtual stack" in widget._summary_label.text(), "the summary names the mode as well"
 
     def test_one_position_names_the_3d_total_as_the_eager_figure(self, qtbot, monkeypatch) -> None:
         """One position and no T: the stacks are one volume, and their total is
-        exactly what eager would cost, so the line says it once rather than
-        printing two numbers a reader would add together."""
+        exactly what loading into memory would cost, so the line says it once."""
         widget = self._widget_for(qtbot, monkeypatch, axes=("C", "Z", "Y", "X"), shape=(3, 4, 32, 32))
         widget._set_all_channels(True)
         widget._memory_lazy_radio.setChecked(True)
 
         strategy = widget.resolve_strategy()
         assert strategy.stack_bytes * strategy.layers == strategy.eager_bytes
-        assert "3D holds all 3 stacks" in strategy.reason
-        assert "the same as eager" in strategy.reason
-        assert "Eager would need" not in strategy.reason, "said once, not twice"
+        assert "The 3D view reads all 3 stacks" in strategy.reason
+        assert "the same as loading into memory" in strategy.reason
+        assert "Loading into memory would take" not in strategy.reason, "said once, not twice"
 
     def test_several_positions_report_one_stack_at_a_time(self, qtbot, monkeypatch) -> None:
         """With several positions the total is not what 3D pulls: the hook
@@ -982,16 +974,12 @@ class TestMemoryTexts:
 
         strategy = widget.resolve_strategy()
         assert "per stack" in strategy.reason
-        assert "holds" in strategy.reason, "the figure is memory held, and the disk read is larger"
-        assert "the same as eager" not in strategy.reason
-        assert "Eager would need" in strategy.reason
+        assert "The 3D view reads" in strategy.reason
+        assert "the same as loading into memory" not in strategy.reason
+        assert "Loading into memory would take" in strategy.reason
 
     def test_unknown_free_memory_resolves_auto_to_lazy(self, qtbot, monkeypatch) -> None:
-        """Auto answers "does eager fit?". With no reading, it has no answer.
-
-        A guessed figure would let Auto resolve to eager on a machine with
-        nothing free, so an unknown reading resolves to lazy and says so.
-        """
+        """Automatic answers 'does loading into memory fit?'. With no reading, it uses a virtual stack."""
         widget = self._widget_for(qtbot, monkeypatch)
         monkeypatch.setattr(widget_module, "available_ram_bytes", lambda: None)
 
@@ -999,14 +987,14 @@ class TestMemoryTexts:
 
         assert strategy.mode == "lazy"
         assert strategy.free_bytes is None
-        assert "free memory unknown" in strategy.reason
-        assert "GiB free" not in strategy.reason
+        assert "free memory could not be read" in strategy.reason
+        assert "GB free" not in strategy.reason
 
         # The timer's own callback reaches the same state, and must not raise
         # on a None reading either.
         widget._on_memory_tick()
         widget._on_memory_tick()
-        assert "free memory unknown" in widget._strategy_label.text()
+        assert "free memory could not be read" in widget._strategy_label.text()
 
     def test_unknown_free_memory_still_allows_forced_eager(self, qtbot, monkeypatch) -> None:
         """Eager was asked for explicitly, so it happens -- it just claims nothing."""
@@ -1031,7 +1019,7 @@ class TestMemoryTexts:
 
     def test_sizes_below_a_megabyte_are_not_reported_as_zero(self, qtbot, monkeypatch) -> None:
         widget = self._widget_for(qtbot, monkeypatch, axes=("Y", "X"), shape=(8, 8))
-        assert widget._format_bytes(widget._estimate_data_bytes()).endswith("KiB")
+        assert widget._format_bytes(widget._estimate_data_bytes()).endswith("KB")
 
     def test_the_plane_figure_is_the_whole_frame_channels_included(self, qtbot, monkeypatch) -> None:
         """nd2 chunks a whole frame, which is every channel at once.
@@ -1058,7 +1046,7 @@ class TestMemoryTexts:
         axis both sides silently mean one position, and the forwarding goes
         unexercised.
         """
-        from napari_nd2._core import lazy_costs
+        from napari_nd2_loader._core import lazy_costs
 
         widget = _widget(qtbot, monkeypatch, np.zeros((4, 3, 4, 16, 16), np.uint16), axes=("P", "C", "Z", "Y", "X"))
         widget.set_path("f.nd2")
@@ -1084,7 +1072,7 @@ class TestMemoryTexts:
         _lazy_costs, and the reader legitimately passes positions=1, so pinning
         positions=1 inside resolve_strategy would leave the suite green.
         """
-        from napari_nd2._core import FileFacts, resolve_strategy
+        from napari_nd2_loader._core import FileFacts, resolve_strategy
 
         facts = FileFacts(
             path="/data/f.nd2",
@@ -1136,7 +1124,7 @@ class TestLiveFreeMemory:
         widget._on_memory_tick()
 
         assert widget._strategy_label.text() != before
-        assert "999.0 GiB free" in widget._strategy_label.text()
+        assert "999.0 GB free" in widget._strategy_label.text()
 
     def test_auto_only_flips_after_two_ticks_agree(self, qtbot, monkeypatch) -> None:
         """A selection sitting on the threshold must not flicker twice a second."""
@@ -1145,13 +1133,13 @@ class TestLiveFreeMemory:
         assert widget._memory_auto_radio.isChecked() is True
         settled = widget._strategy_label.text()
 
-        # Free memory collapses: the verdict should be lazy, but not on the first tick.
+        # Free memory collapses: the verdict should be virtual stack, but not on the first tick.
         monkeypatch.setattr(widget_module, "available_ram_bytes", lambda: 1)
         widget._on_memory_tick()
         assert widget._strategy_label.text() == settled, "one tick is not enough"
 
         widget._on_memory_tick()
-        assert widget._strategy_label.text().startswith("Auto: lazy")
+        assert widget._strategy_label.text().startswith("Automatic will use a virtual stack")
 
 
 class TestLayerUnits:
@@ -1164,18 +1152,13 @@ class TestLayerUnits:
         widget._load_into_napari()
         return widget
 
-    def test_microns_after_the_um_segment(self, qtbot, monkeypatch) -> None:
-        """Set through layer.units, not viewer.scale_bar.unit.
-
-        scale_bar.unit is deprecated as of napari 0.8.0, has no effect there, and
-        goes away in 0.9.0, where napari computes the bar from the layers.
-        layer.units exists on 0.7.0 too, so there is one path. A default load
-        labels the layers in pixels.
-        """
+    def test_microns_after_update(self, qtbot, monkeypatch) -> None:
+        """Set through layer.units, not viewer.scale_bar.unit."""
         widget = self._loaded(qtbot, monkeypatch)
         assert widget.viewer.layers[0].units == ("pixel", "pixel", "pixel")
 
-        widget._apply_scale_to_group(physical=True)
+        widget._units_physical_radio.setChecked(True)
+        widget._update_into_napari()
         assert widget.viewer.layers[0].units == ("um", "um", "um")
 
     def test_a_hand_edited_layer_is_not_relabelled(self, qtbot, monkeypatch) -> None:
@@ -1229,10 +1212,12 @@ class TestLayerUnits:
         monkeypatch.setattr(widget_module.napari, "__version__", version)
         widget = self._loaded(qtbot, monkeypatch)
 
-        widget._apply_scale_to_group(physical=True)
+        widget._units_physical_radio.setChecked(True)
+        widget._update_into_napari()
         assert widget.viewer.scale_bar.unit == after_um
 
-        widget._apply_scale_to_group(physical=False)
+        widget._units_pixels_radio.setChecked(True)
+        widget._update_into_napari()
         assert widget.viewer.scale_bar.unit == after_px
 
     def test_a_foreign_layer_is_not_relabelled(self, qtbot, monkeypatch) -> None:
@@ -1243,27 +1228,18 @@ class TestLayerUnits:
         widget.viewer.layers.append(foreign)
         widget.viewer.layers.selection.add(foreign)
 
-        widget._apply_scale_to_group(physical=True)
+        widget._units_physical_radio.setChecked(True)
+        widget._update_into_napari()
 
         assert foreign.units is None
 
 
 class TestThePanelOrder:
-    """The px | um control sits above the button, not below it.
-
-    Underneath, it reads as part of what the button is about to do. It is not: it
-    retags layers already in the viewer and has no bearing on the next load. The
-    Units radios under "How to load" are the ones that do.
-    """
+    """The single Units control sits inside How to load, above the button."""
 
     @staticmethod
     def _flat(widget):
-        """Every widget under this one, in the order the layouts place them.
-
-        Descends through the panel's own QScrollArea, which holds its content in
-        a child widget rather than in a layout item. Without that the walk stops
-        at the scroll area and finds nothing, which passes while checking nothing.
-        """
+        """Every widget under this one, in the order the layouts place them."""
         from qtpy.QtWidgets import QScrollArea
 
         found = []
@@ -1287,23 +1263,14 @@ class TestThePanelOrder:
         return found
 
     def test_the_units_control_comes_before_the_button(self, qtbot, monkeypatch) -> None:
-        """One walk, three orderings.
-
-        The annotation warning is about those same already-loaded layers and
-        travels with the control. The two units controls do different things and
-        must not be adjacent: the load-time radios stay under "How to load",
-        after the memory radios and before px | um.
-        """
+        """One walk: Memory -> Units -> state line -> annotation warning -> main button."""
         widget = _widget(qtbot, monkeypatch, np.zeros((4, 8, 8), np.uint16))
         order = self._flat(widget)
-        from qtpy.QtWidgets import QPushButton
+        button_at = order.index(widget._update_button)
+        units_at = order.index(widget._units_physical_radio)
 
-        load = next(w for w in order if isinstance(w, QPushButton) and w.text() == "Update")
-        units_at, button_at = order.index(widget._unit_px_button), order.index(load)
-
-        assert units_at < button_at, "px | um is below the button again"
-        assert order.index(widget._annotation_warning) < button_at
-        assert order.index(widget._memory_auto_radio) < order.index(widget._units_physical_radio) < units_at
+        assert order.index(widget._memory_auto_radio) < units_at < order.index(widget._layer_state_label)
+        assert order.index(widget._layer_state_label) < order.index(widget._annotation_warning) < button_at
 
 
 class TestWhatInsertionActuallyCosts:
@@ -1630,5 +1597,63 @@ class TestWhenTheResamplingGroupIsLive:
         widget._memory_lazy_radio.setChecked(True)
 
         assert widget._resample_box.isEnabled() is False
-        assert widget._resample_box.toolTip() == "Resampling applies to eager loads only."
-        assert "not resampled" in widget._result_shape_label.text(), "the shape line says so as well"
+        assert widget._resample_box.toolTip() == "Resizing needs the stack in memory."
+        assert "not resized" in widget._result_shape_label.text(), "the shape line says so as well"
+
+
+class TestUILanguageAndControls:
+    """Collapsed Advanced section, Load/Update button and plain-language labels."""
+
+    def test_advanced_resize_starts_collapsed_and_toggles(self, qtbot, monkeypatch) -> None:
+        widget = _widget(qtbot, monkeypatch, np.zeros((4, 16, 16), np.uint16))
+        assert widget._resample_box.toggle_button.text() == "Advanced: resize the image"
+        assert widget._resample_box.is_expanded() is False
+        assert widget._resample_box._content.isHidden() is True
+        assert "2D or as a 3D maximum projection" in widget._resample_note_label.text()
+
+        widget._resample_box.set_expanded(True)
+        assert widget._resample_box.is_expanded() is True
+        assert widget._resample_box._content.isHidden() is False
+
+    def test_main_button_switches_between_load_and_update(self, qtbot, monkeypatch) -> None:
+        """Browse -> Load -> after load -> Update -> after deleting layers -> Load."""
+        widget = _widget(qtbot, monkeypatch, np.zeros((2, 4, 8, 8), np.uint16), axes=("C", "Z", "Y", "X"))
+        assert widget._update_button.text() == "Load"
+
+        widget.set_path("f.nd2")
+        assert widget._update_button.text() == "Load"
+        assert widget._update_button.isEnabled() is True
+
+        widget._update_into_napari()
+        assert widget._update_button.text() == "Update"
+
+        for layer in list(widget.viewer.layers):
+            widget.viewer.layers.remove(layer)
+        widget._refresh_update_button()
+        assert widget._update_button.text() == "Load"
+
+    def test_confirmed_labels_have_no_developer_jargon(self, qtbot, monkeypatch) -> None:
+        widget = _widget(qtbot, monkeypatch, np.zeros((2, 4, 8, 8), np.uint16), axes=("C", "Z", "Y", "X"))
+        widget.set_path("f.nd2")
+        assert widget._memory_auto_radio.text() == "Automatic"
+        assert widget._memory_lazy_radio.text() == "Use virtual stack"
+        assert widget._memory_eager_radio.text() == "Load into memory"
+        assert widget._units_pixels_radio.text() == "Pixels"
+        assert widget._units_physical_radio.text() == "Calibrated (µm)"
+        assert widget._untick_blank_button.text() == "Untick Black"
+        assert widget._resample_off_radio.text() == "Off"
+        assert widget._resample_iso_radio.text() == "Isotropic"
+        assert widget._resample_custom_radio.text() == "Custom size"
+        # No developer vocabulary in visible text lines.
+        visible_text = "\n".join(
+            [
+                widget._axes_label.text(),
+                widget._voxel_label.text(),
+                widget._strategy_label.text(),
+                widget._units_label.text(),
+                widget._result_shape_label.text(),
+                widget._summary_label.text(),
+            ]
+        )
+        for forbidden in ("Lazy (Dask)", "Eager", "MiB", "GiB", "scale 1", "coordinate mode", "uint16"):
+            assert forbidden not in visible_text, f"found {forbidden!r} in:\n{visible_text}"

@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from napari_nd2._core import lazy_costs, update_peak
+from napari_nd2_loader._core import lazy_costs, update_peak
 
 SIZES = {"P": 4, "T": 5, "Z": 3, "C": 2, "Y": 8, "X": 16}
 AXES = ["P", "T", "Z", "C", "Y", "X"]

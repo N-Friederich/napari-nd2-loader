@@ -33,11 +33,11 @@ from napari.components import ViewerModel
 from napari.utils._proxies import PublicOnlyProxy
 from napari.layers.base.base import Layer
 
-import napari_nd2._widget as widget_module
-from napari_nd2 import _files, _settings
-from napari_nd2._files import for_viewer
-from napari_nd2._widget import ND2ReaderWidget
-from napari_nd2._registry import METADATA_KEY, registry
+import napari_nd2_loader._widget as widget_module
+from napari_nd2_loader import _files, _settings
+from napari_nd2_loader._files import for_viewer
+from napari_nd2_loader._widget import ND2ReaderWidget
+from napari_nd2_loader._registry import METADATA_KEY, registry
 
 from ._fakes import make_nd2_class, patch_nd2_file
 
@@ -134,7 +134,7 @@ class TestTheTransformIsWholeOrNothing:
         assert not widget._units_physical_radio.isChecked(), "the radio shows what was applied"
         assert widget._settings.use_physical_scale is False, "and so does the setting"
         assert any(layers[victim].name in message for message in said), said
-        assert any("dimensional" in message for message in said), said
+        assert any("changed outside this plugin" in message for message in said), said
 
     def test_a_stored_scale_that_does_not_describe_the_layer_refuses_the_group(self, qtbot, monkeypatch) -> None:
         """A stored voxel size shorter than the layer refuses the group, out loud.
@@ -152,7 +152,7 @@ class TestTheTransformIsWholeOrNothing:
 
         assert _scales(widget) == [(1.0, 1.0, 1.0)] * 2
         assert _modes(widget) == ["pixel"] * 2
-        assert any("stored voxel size" in message for message in said), said
+        assert any("changed outside this plugin" in message for message in said), said
 
         said.clear()
         widget._update_button.click()
@@ -179,50 +179,217 @@ class TestTheTransformIsWholeOrNothing:
         assert _scales(widget) == [(2.0, 0.5, 0.5)] * 2, "nothing moved"
         assert _modes(widget) == ["physical"] * 2
         assert widget._units_physical_radio.isChecked(), "the radio shows what the layers are in"
-        assert widget._settings.use_physical_scale is True
-        assert any("pixel coordinates" in message for message in said), said
+        assert widget._settings.use_physical_scale is False, "per-file radio never mutates the session default"
+        assert any("pixels" in message for message in said), said
 
 
-class TestTheButtonsRunTheSameRule:
-    """The px and µm buttons, the second door to one act."""
+class TestSingleUnitsDoor:
+    """No separate px|µm button door exists; units switch solely through Load/Update."""
 
-    @pytest.mark.parametrize("physical", [True, False], ids=["um", "px"])
-    def test_a_resized_array_refuses_the_button_too(self, qtbot, monkeypatch, physical) -> None:
-        widget, viewer, said = _panel(qtbot, monkeypatch)
-        _load(widget)
-        if not physical:
-            widget._units_physical_radio.setChecked(True)
-            widget._update_button.click()
-        was = _scales(widget)
-        _break_the_array(_group(widget)[0])
+    def test_px_um_segments_and_button_door_are_gone(self, qtbot, monkeypatch) -> None:
+        widget, _viewer, _said = _panel(qtbot, monkeypatch)
+        assert not hasattr(widget, "_unit_px_button")
+        assert not hasattr(widget, "_unit_um_button")
+        assert not hasattr(widget, "_apply_scale_to_group")
+        assert not hasattr(widget, "_put_units_control")
 
-        said.clear()
-        viewer.layers.selection.clear()
-        (widget._unit_um_button if physical else widget._unit_px_button).click()
+    def test_browsing_already_open_path_switches_to_that_row_without_stomp(self, qtbot, monkeypatch) -> None:
+        """Browse on an already-open path shows its row and remembered units."""
+        widget, viewer, _said = _panel(qtbot, monkeypatch, name="a.nd2")
+        widget._units_physical_radio.setChecked(True)
+        _load(widget, positions=(0,), channels=(0,))
+        entry_a = for_viewer(viewer).entries()[0]
+        assert entry_a.selection.units == "physical"
 
-        assert _scales(widget) == was, "nothing moved"
-        assert any("Not switching" in message for message in said), said
+        widget.set_path("b.nd2")
+        widget._units_pixels_radio.setChecked(True)
+        _load(widget, positions=(0,), channels=(0,))
+        assert widget._units_pixels_radio.isChecked()
 
-    @pytest.mark.parametrize("physical", [True, False], ids=["um", "px"])
-    def test_nothing_escapes_the_button_slot(self, qtbot, monkeypatch, physical) -> None:
-        """The boundary itself, against a raise the preflight cannot intercept.
+        # Browse back to a.nd2: switches cleanly to row A, keeps µm, nothing to update.
+        widget.set_path("a.nd2")
+        assert for_viewer(viewer).current is entry_a
+        assert widget._units_physical_radio.isChecked()
+        assert not widget._current_plan(), widget._current_plan().summary()
 
-        A Qt slot connected straight to ``clicked`` has nothing above it to catch
-        an exception, and one escaping there takes the process down rather than
-        failing a test.
-        """
-        widget, viewer, said = _panel(qtbot, monkeypatch)
-        _load(widget)
+    def test_held_back_update_snaps_radio_and_row_back_to_applied_units(self, qtbot, monkeypatch) -> None:
+        """A held-back Update must not leave refused units on the radio or row."""
+        widget, _viewer, _said = _panel(qtbot, monkeypatch, name="a.nd2")
+        _load(widget, positions=(0,), channels=(0, 1, 2))
+        entry_a = widget._entry()
+        # Take over channel 0 in the console while keeping channel 1 and unticking channel 2.
+        # Channel 2's removal is independent (keeps Update enabled); channel 1's rescale is held back.
+        ch0 = next(layer for layer in _group(widget) if layer.metadata[METADATA_KEY]["channel_index"] == 0)
+        ch0.data = np.zeros_like(ch0.data)
 
-        def explode(*_args, **_kwargs):
-            raise RuntimeError("something the preflight cannot see")
+        widget._units_physical_radio.setChecked(True)
+        _tick(widget._channel_checkboxes, {0, 1})
+        assert widget._update_button.isEnabled(), widget._update_preview_label.text()
+        widget._update_button.click()
 
-        widget._apply_scale_to_group_now = explode
-        said.clear()
-        viewer.layers.selection.clear()
-        (widget._unit_um_button if physical else widget._unit_px_button).click()
+        assert entry_a.selection.units == "pixel", "refused units must not be stored in the row"
+        assert widget._units_pixels_radio.isChecked(), "radio must snap back to pixel"
+        # Visiting another file and returning must still show pixels.
+        widget.set_path("b.nd2")
+        _load(widget, positions=(0,), channels=(0,))
+        widget._show_entry(entry_a)
+        assert widget._units_pixels_radio.isChecked()
 
-        assert any("something the preflight cannot see" in message for message in said), said
+    def test_reopened_dock_hydrates_from_current_row(self, qtbot, monkeypatch) -> None:
+        """Closing and reopening the dock shows the active row's file, ticks and units."""
+        widget, viewer, _said = _panel(qtbot, monkeypatch, name="a.nd2")
+        widget._units_physical_radio.setChecked(True)
+        _load(widget, positions=(0,), channels=(0,))
+        entry_a = for_viewer(viewer).entries()[0]
+
+        widget.set_path("b.nd2")
+        widget._units_pixels_radio.setChecked(True)
+        _load(widget, positions=(0,), channels=(0, 1))
+        widget._show_entry(entry_a)
+        widget.close()
+
+        reopened = ND2ReaderWidget(PublicOnlyProxy(viewer))
+        qtbot.addWidget(reopened)
+        reopened.show()
+
+        assert reopened._path == entry_a.path
+        assert reopened._units_physical_radio.isChecked()
+        assert not reopened._current_plan(), reopened._current_plan().summary()
+        # b.nd2's newest layer is still the active selection, so the state line describes b.nd2.
+        assert "b.nd2" in reopened._layer_state_label.text()
+        viewer.layers.selection.active = entry_a.layers(viewer)[0]
+        assert "a.nd2" in reopened._layer_state_label.text()
+
+    def test_refused_lazy_read_updates_strategy_survives_switch_and_leaves_no_empty_row(
+        self, qtbot, monkeypatch
+    ) -> None:
+        """Refused lazy read updates strategy, persists on switch, and leaves no empty row."""
+        from napari_nd2_loader._core import LazyUnavailableError
+
+        widget, viewer, _said = _panel(qtbot, monkeypatch, name="broken.nd2")
+        widget._memory_lazy_radio.setChecked(True)
+        widget.hide()  # headless: _confirm_eager_after_lazy_failure raises LazyUnavailableError
+
+        def no_dask(self, *a, **kw):
+            raise RuntimeError("unsupported layout")
+
+        monkeypatch.setattr(widget_module.nd2.ND2File, "to_dask", no_dask)
+        with pytest.raises(LazyUnavailableError):
+            widget._update_into_napari()
+
+        assert "unsupported layout" in widget._strategy_label.text()
+        assert len(for_viewer(viewer)) == 0, "refused first load must not leave a stray empty row"
+
+        # If a row DOES exist and lazy fails later, switching away and back remembers the failure.
+        widget.show()
+        monkeypatch.setattr(widget, "_confirm_eager_after_lazy_failure", lambda _n: True)
+        widget._update_into_napari()
+        entry_broken = for_viewer(viewer).entries()[0]
+        assert entry_broken.lazy_failure == "unsupported layout"
+
+        widget.set_path("other.nd2")
+        widget._memory_eager_radio.setChecked(True)
+        _load(widget, positions=(0,), channels=(0,))
+        widget._show_entry(entry_broken)
+        assert widget._lazy_failure == "unsupported layout"
+        assert "unsupported layout" in widget._strategy_label.text()
+
+    def test_redrop_never_overwrites_remembered_selection_of_unloaded_row(self, qtbot, monkeypatch) -> None:
+        """Re-dropping a path whose row has no layers adds a new row instead of clobbering it."""
+        widget, viewer, _said = _panel(qtbot, monkeypatch, name="sample.nd2")
+        widget._units_physical_radio.setChecked(True)
+        _load(widget, positions=(0,), channels=(0,))
+        original_entry = for_viewer(viewer).entries()[0]
+        assert original_entry.selection.units == "physical"
+        assert original_entry.selection.channels == (0,)
+
+        # Delete its layers so the row is unloaded.
+        for layer in list(viewer.layers):
+            viewer.layers.remove(layer)
+        assert not original_entry.is_loaded(viewer)
+
+        # Simulate a drop of the same file via note_read.
+        dropped_layer = viewer.add_image(np.zeros((3, 8, 8), np.uint16), name="sample_ch0")
+        _files.note_read(
+            viewer,
+            original_entry.path,
+            {
+                "path": original_entry.path,
+                "sizes": {"C": 2, "Z": 3, "Y": 8, "X": 8},
+                "axes": ["C", "Z", "Y", "X"],
+                "loaded_channels": [0, 1],
+                "strategy": "eager",
+            },
+            "drop-load-id",
+            [dropped_layer],
+        )
+
+        assert len(for_viewer(viewer)) == 2
+        assert original_entry.selection.units == "physical"
+        assert original_entry.selection.channels == (0,)
+
+    def test_mixed_units_and_right_aligned_t_vs_z_are_named_and_clear_07_scale_bar(self, qtbot, monkeypatch) -> None:
+        """Mixed units are named in the state line and scale_bar.unit is None on napari 0.7."""
+        real_is_07 = not widget_module._scale_bar_reads_layer_units()
+        synced: list[str | None] = []
+        widget, viewer, _said = _panel(qtbot, monkeypatch, name="a.nd2")
+        real_sync = widget._sync_scale_bar_unit
+
+        def spy_sync(unit: str | None) -> None:
+            synced.append(unit)
+            if real_is_07:
+                real_sync(unit)
+
+        monkeypatch.setattr(widget, "_sync_scale_bar_unit", spy_sync)
+
+        def last_scale_bar_unit() -> str | None:
+            assert synced, "expected _sync_scale_bar_unit to be called"
+            if real_is_07:
+                assert viewer.scale_bar.unit == synced[-1]
+            return synced[-1]
+
+        widget._units_physical_radio.setChecked(True)
+        _load(widget, positions=(0,), channels=(0,))
+        layer_a = viewer.layers[0]
+        assert last_scale_bar_unit() == "um"
+
+        # Second file in pixels -> mixed viewer.
+        widget.set_path("b.nd2")
+        widget._units_pixels_radio.setChecked(True)
+        _load(widget, positions=(0,), channels=(0,))
+        layer_b = viewer.layers[-1]
+
+        assert "Mixed units" in widget._layer_state_label.text()
+        assert last_scale_bar_unit() is None
+        # Clicking layer A or layer B must NOT flip scale_bar.unit on 0.7!
+        viewer.layers.selection.select_only(layer_a)
+        widget._update_layer_state_label()
+        assert last_scale_bar_unit() is None
+        assert "Mixed units" in widget._layer_state_label.text()
+
+        viewer.layers.selection.select_only(layer_b)
+        widget._update_layer_state_label()
+        assert last_scale_bar_unit() is None
+
+        # Switch B to µm too -> viewer agrees again!
+        widget._units_physical_radio.setChecked(True)
+        widget._update_button.click()
+        assert "Mixed units" not in widget._layer_state_label.text()
+        assert last_scale_bar_unit() == "um"
+
+        # Right-aligned mismatch: (T, Y, X) in µm beside (Z, Y, X) in µm.
+        t_data = np.zeros((4, 8, 8), dtype=np.uint16)
+        patch_nd2_file(
+            monkeypatch,
+            widget_module,
+            make_nd2_class(t_data, ("T", "Y", "X"), voxel=(None, 0.5, 0.5), channel_names=("GFP",)),
+        )
+        widget.set_path("timelapse2d.nd2")
+        widget._units_physical_radio.setChecked(True)
+        widget._update_button.click()
+        assert "Mixed units" in widget._layer_state_label.text()
+        assert "time axis (T) and a Z axis" in widget._layer_state_label.text()
+        assert last_scale_bar_unit() is None
 
 
 class TestRgbLayersStayTransformable:
@@ -245,7 +412,7 @@ class TestRgbLayersStayTransformable:
         _break_the_array(layer)
         blocked = ND2ReaderWidget._untransformable_in_group([layer])
         assert [name for name, _why in blocked] == ["colour"]
-        assert "needs 4" in blocked[0][1], blocked
+        assert "changed outside this plugin" in blocked[0][1], blocked
 
 
 class TestWhichModeAPressIsIn:
@@ -273,47 +440,71 @@ class TestWhichModeAPressIsIn:
         assert _modes(widget) == ["pixel"] * 3
 
     def test_a_row_switch_still_does_not_rewrite_the_viewers_setting(self, qtbot, monkeypatch) -> None:
-        """The other half of the same rule: showing a row moves the radio only."""
+        """Per-file units: toggling or updating one row never mutates the session default."""
         widget, viewer, _said = _panel(qtbot, monkeypatch)
         _load(widget)
         widget._units_physical_radio.setChecked(True)
         widget._update_button.click()
-        assert widget._settings.use_physical_scale is True
+        assert widget._settings.use_physical_scale is False, (
+            "switching one file to µm leaves the session default pixels"
+        )
 
         widget.set_path("other.nd2")
+        assert widget._units_pixels_radio.isChecked(), "a newly opened file seeds from the session default (pixels)"
         _load(widget, channels=(0,))
         first = for_viewer(viewer).entries()[0]
-        widget._settings.use_physical_scale = False
         widget._show_entry(first)
 
-        assert widget._units_physical_radio.isChecked(), "the row's own units are back on the radio"
-        assert widget._settings.use_physical_scale is False, "and the viewer's setting was left alone"
+        assert widget._units_physical_radio.isChecked(), "the first row's own units are back on the radio"
+        assert widget._settings.use_physical_scale is False, "and the viewer's session default was left alone"
+
+    def test_open_typed_path_seeds_new_file_from_session_default_not_previous_row(
+        self, qtbot, monkeypatch, tmp_path
+    ) -> None:
+        """Pressing Open on file B after switching file A to µm loads B in pixels and preserves A's row."""
+        file_a = tmp_path / "a.nd2"
+        file_b = tmp_path / "b.nd2"
+        file_a.write_bytes(b"nd2")
+        file_b.write_bytes(b"nd2")
+        widget, viewer, _said = _panel(qtbot, monkeypatch)
+        widget.set_path(str(file_a))
+        _load(widget)
+        widget._units_physical_radio.setChecked(True)
+        widget._update_button.click()
+        assert widget._units_physical_radio.isChecked()
+
+        widget._file_edit.setText(str(file_b))
+        widget._open_typed_path()
+
+        assert widget._units_pixels_radio.isChecked(), "file B must open in pixels (session default)"
+        entries = for_viewer(viewer).entries()
+        assert len(entries) == 2
+        assert entries[0].selection.units == "physical", "leaving row A kept its µm selection"
+        assert entries[1].selection.units == "pixel", "new row B recorded pixel selection"
 
     @pytest.mark.parametrize("physical", [True, False], ids=["to-um", "to-pixels"])
     def test_moving_it_fires_no_handler_in_either_direction(self, qtbot, monkeypatch, physical) -> None:
-        """Both radios blocked before either is set, which is not the same thing.
+        """Both radios blocked before either is set, and the session default is never touched.
 
         They are one exclusive ``QButtonGroup``, so checking the first unchecks
         the second, and blocking them one at a time leaves the second unblocked
         while that happens. The handler it would fire runs
         ``_update_result_shape_labels`` from inside a half-hydrated prefill, which
         is the one thing the blocking exists to prevent.
-
-        ``_put_units_control`` is the one helper both refusals and the prefill go
-        through, so the radio and the setting moving together is checked here too.
         """
         widget, _viewer, _said = _panel(qtbot, monkeypatch)
-        widget._put_units_control(not physical)
+        widget._settings.use_physical_scale = not physical
+        widget._set_units_radio(not physical)
 
         fired: list[bool] = []
         widget._units_physical_radio.toggled.disconnect()
         widget._units_physical_radio.toggled.connect(lambda: fired.append(True))
 
-        widget._put_units_control(physical)
+        widget._set_units_radio(physical)
 
         assert fired == [], f"the units handler fired {len(fired)} time(s)"
         assert widget._units_physical_radio.isChecked() is physical
-        assert widget._settings.use_physical_scale is physical
+        assert widget._settings.use_physical_scale is (not physical), "moving the per-file radio must not alter setting"
 
 
 class TestADropHydratesAsWhatItBuilt:
@@ -321,6 +512,7 @@ class TestADropHydratesAsWhatItBuilt:
 
     def test_a_drop_puts_the_units_control_back_to_pixels(self, qtbot, monkeypatch) -> None:
         widget, _viewer, _said = _panel(qtbot, monkeypatch)
+        widget._settings.use_physical_scale = True
         _load(widget)
         widget._units_physical_radio.setChecked(True)
         widget._update_button.click()
@@ -340,7 +532,35 @@ class TestADropHydratesAsWhatItBuilt:
         )
 
         assert widget._units_pixels_radio.isChecked(), "the drop built pixels, so the panel says pixels"
-        assert widget._settings.use_physical_scale is False
+        assert widget._settings.use_physical_scale is True, "prefill does not clobber the viewer's session default"
+
+    def test_adding_a_layer_in_microns_passes_um_units_directly_to_add_image(self, qtbot, monkeypatch) -> None:
+        """Layers added while a file is in µm arrive with um units immediately (no inconsistent-units toast)."""
+        widget, viewer, _said = _panel(qtbot, monkeypatch)
+        seen_on_insert: list[tuple[str, ...]] = []
+
+        def on_insert(event) -> None:
+            layer = event.value
+            seen_on_insert.append(tuple(str(u) for u in layer.units))
+
+        viewer.layers.events.inserted.connect(on_insert)
+        try:
+            _load(widget, channels=(0,))
+            assert len(seen_on_insert) == 1
+            assert all("pixel" in u for u in seen_on_insert[0]), seen_on_insert
+
+            widget._units_physical_radio.setChecked(True)
+            widget._update_button.click()
+            seen_on_insert.clear()
+
+            _tick(widget._channel_checkboxes, {0, 1})
+            widget._update_button.click()
+            assert len(seen_on_insert) == 1
+            assert all("micrometer" in u or "um" in u for u in seen_on_insert[0]), (
+                f"new layer must enter with micrometre units immediately, got {seen_on_insert}"
+            )
+        finally:
+            viewer.layers.events.inserted.disconnect(on_insert)
 
 
 class TestTheCommitRollsBackToo:
@@ -427,32 +647,12 @@ class TestTheCommitRollsBackToo:
         assert seen[:2] == [str(layers[0].name), str(victim.name)], seen
         assert self._state(widget) == before, "a failed coordinate change left state behind"
         assert len(said) == 1, said
-        assert victim.name in said[0] and ("µm" in said[0] or "pixel coordinates" in said[0]), said
+        assert victim.name in said[0] and ("micrometres" in said[0] or "pixels" in said[0]), said
         assert "could not be read as an ND2 file" not in said[0], said
 
         # And the panel still works.
         (widget._units_physical_radio if to_physical else widget._units_pixels_radio).setChecked(True)
         widget._update_button.click()
-        wanted = (2.0, 0.5, 0.5) if to_physical else (1.0, 1.0, 1.0)
-        assert _scales(widget) == [wanted] * 2
-
-    @pytest.mark.parametrize("to_physical", [True, False], ids=["to-um", "to-pixels"])
-    def test_the_button_door_puts_every_layer_back(self, qtbot, monkeypatch, to_physical) -> None:
-        widget, layers, said = self._group_in(qtbot, monkeypatch, physical=not to_physical)
-        victim = layers[1]
-        before = self._state(widget)
-        widget.viewer.layers.selection.clear()
-
-        with self._scale_raises_for(victim) as seen:
-            (widget._unit_um_button if to_physical else widget._unit_px_button).click()
-
-        assert seen[:2] == [str(layers[0].name), str(victim.name)], seen
-        assert self._state(widget) == before, "a failed coordinate change left state behind"
-        assert len(said) == 1, said
-        assert victim.name in said[0] and ("µm" in said[0] or "pixel coordinates" in said[0]), said
-
-        widget.viewer.layers.selection.clear()
-        (widget._unit_um_button if to_physical else widget._unit_px_button).click()
         wanted = (2.0, 0.5, 0.5) if to_physical else (1.0, 1.0, 1.0)
         assert _scales(widget) == [wanted] * 2
 
@@ -506,9 +706,9 @@ class TestARefusalDoesNotLeaveTheModeInTheRow:
         widget._update_button.click()
 
         order: list[str] = []
-        real_units = widget._put_units_control
+        real_units = widget._set_units_radio
         real_refresh = widget._refresh_update_button
-        widget._put_units_control = lambda physical: (order.append("units"), real_units(physical))[1]
+        widget._set_units_radio = lambda physical, **kw: (order.append("units"), real_units(physical, **kw))[1]
         widget._refresh_update_button = lambda: (order.append("refresh"), real_refresh())[1]
 
         widget.prefill(
@@ -560,10 +760,12 @@ class TestTheFlipShowsTheCurrentPlane:
         viewer.dims.set_current_step(0, 2)
         assert np.array_equal(self._shown(layer), layer.data[2]), "the fixture must start on plane 2"
 
-        widget._unit_um_button.click()
+        widget._units_physical_radio.setChecked(True)
+        widget._update_button.click()
         assert tuple(float(v) for v in layer.scale) == (2.0, 0.5, 0.5)
         assert np.array_equal(self._shown(layer), layer.data[2]), "µm: napari held an empty placeholder slice"
 
-        widget._unit_px_button.click()
+        widget._units_pixels_radio.setChecked(True)
+        widget._update_button.click()
         assert tuple(float(v) for v in layer.scale) == (1.0, 1.0, 1.0)
         assert np.array_equal(self._shown(layer), layer.data[2]), "px: napari held plane 0 instead of plane 2"

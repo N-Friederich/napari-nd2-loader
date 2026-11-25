@@ -15,10 +15,10 @@ import numpy as np
 import pytest
 from napari.components import ViewerModel
 
-import napari_nd2._widget as widget_module
-from napari_nd2 import _settings, get_reader
-from napari_nd2._reader import reader_function
-from napari_nd2._widget import ND2ReaderWidget
+import napari_nd2_loader._widget as widget_module
+from napari_nd2_loader import _settings, get_reader
+from napari_nd2_loader._reader import reader_function
+from napari_nd2_loader._widget import ND2ReaderWidget
 
 from ._fakes import FakeViewer, make_nd2_class, patch_nd2_file
 
@@ -183,7 +183,7 @@ class TestUnitsFollowTheCalibration:
 class TestTheReaderKeepsThePathItAccepted:
     def test_a_path_object_is_read_rather_than_dropped(self, tmp_path) -> None:
         """A Path survives the whole way through: it reaches the file and comes back as layers."""
-        sample = Path(__file__).resolve().parent.parent / ".data" / "napari-nd2" / "header_test1.nd2"
+        sample = Path(__file__).resolve().parent.parent / ".data" / "napari-nd2-loader" / "header_test1.nd2"
         if not sample.exists():
             pytest.skip("run scripts/download_samples.py for the real ND2 this needs")
 
@@ -225,10 +225,10 @@ class TestTheAnchoringGuardCoversWhatItCatches:
         """
         widget, _ = _widget(qtbot, monkeypatch)
         widget._notify = lambda _m: None
-        typed = "~nosuchuser_napari_nd2/sample.nd2"
+        typed = "~nosuchuser_napari_nd2_loader/sample.nd2"
 
         def _no_home(_path):
-            raise RuntimeError("could not determine the home directory of '~nosuchuser_napari_nd2'")
+            raise RuntimeError("could not determine the home directory of '~nosuchuser_napari_nd2_loader'")
 
         monkeypatch.setattr(widget_module, "absolute_path", _no_home)
 

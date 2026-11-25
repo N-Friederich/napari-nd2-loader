@@ -38,6 +38,8 @@ jobs:
     # stale version or date here is permanent. Fails with the file to fix.
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v6
 
@@ -126,6 +128,51 @@ jobs:
           pip install --quiet cffconvert
           cffconvert --validate -i CITATION.cff
 
+      - name: No placeholders left in release metadata
+        # Check active (non-comment) lines of metadata and docs so a template
+        # DOI, zeroed ORCID, or unfinished placeholder can never ship on a tag.
+        run: |
+          python - <<'PY'
+          import pathlib, re, sys
+
+          patterns = [
+              ("placeholder DOI", re.compile(r"XXXXXXX")),
+              ("zeroed ORCID", re.compile(r"0000-0000-0000-0000")),
+              ("template token", re.compile(r"\{\{[^}]+\}\}")),
+              ("TBD/TODO marker", re.compile(r"\b(?:TBD|TODO)\b")),
+          ]
+          targets = [
+              ("pyproject.toml", True),
+              ("CITATION.cff", True),
+              ("CHANGELOG.md", False),
+              ("README.md", False),
+          ]
+          hits = []
+          for filename, strip_hash_comments in targets:
+              for lineno, line in enumerate(pathlib.Path(filename).read_text().splitlines(), 1):
+                  active = line.split("#", 1)[0] if strip_hash_comments else line
+                  for label, pat in patterns:
+                      if pat.search(active):
+                          hits.append(f"{filename}:{lineno}: {label}: {line.strip()}")
+          if hits:
+              for hit in hits:
+                  print(f"::error::{hit}")
+              raise SystemExit(1)
+          print("no placeholders found in active release metadata")
+          PY
+
+  ci:
+    # A v* tag push cannot publish to PyPI unless the full CI suite passes on
+    # the tagged commit. Manual workflow_dispatch rehearsals skip this job so
+    # TestPyPI rehearsals stay fast while still running the full build check.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [guard]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      skip_build: true
+
   build:
     # Runs for both entry points, so the rehearsal builds exactly what a tag
     # would. Everything a release needs to be true is checked here, before a
@@ -133,8 +180,10 @@ jobs:
     needs: [guard]
     # `guard` is skipped on workflow_dispatch, and a skipped dependency would
     # otherwise skip this job too.
-    if: always() && (needs.guard.result == 'success' || needs.guard.result == 'skipped')
+    if: always() && !cancelled() && (needs.guard.result == 'success' || needs.guard.result == 'skipped')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     env:
       # Job-wide rather than on the import step alone: npe2 loads the plugin
       # too, so every step below that touches Qt needs it.
@@ -208,7 +257,7 @@ jobs:
         run: |
           python - <<'PY'
           import glob, os, tarfile
-          want = f"raw.githubusercontent.com/N-Friederich/napari-nd2/{os.environ['ASSET_REF']}/docs/"
+          want = f"raw.githubusercontent.com/N-Friederich/napari-nd2-loader/{os.environ['ASSET_REF']}/docs/"
           (sdist,) = glob.glob("dist/*.tar.gz")
           with tarfile.open(sdist) as archive:
               (name,) = [n for n in archive.getnames() if n.endswith("/README.md")]
@@ -242,13 +291,26 @@ jobs:
         # napari finds this plugin through the napari.manifest entry point and
         # the napari.yaml it points at. A wheel missing either installs cleanly
         # and then does nothing at all, which is the failure mode worth catching
-        # before it is on PyPI for good.
+        # before it is on PyPI for good. Checked with Python rather than
+        # piping unzip/tar into `grep -q` under pipefail (which can SIGPIPE 141).
         run: |
-          set -euo pipefail
-          unzip -l dist/*.whl | grep -q 'napari_nd2/napari.yaml'
-          unzip -p dist/*.whl '*.dist-info/entry_points.txt' | grep -q '\[napari.manifest\]'
-          tar tzf dist/*.tar.gz | grep -q 'napari_nd2/napari.yaml'
-          echo "manifest present in both distributions"
+          python - <<'PY'
+          import glob, tarfile, zipfile
+          (wheel,) = glob.glob("dist/*.whl")
+          with zipfile.ZipFile(wheel) as zf:
+              names = zf.namelist()
+              assert "napari_nd2_loader/napari.yaml" in names, f"missing napari.yaml in {wheel}"
+              ep_files = [n for n in names if n.endswith(".dist-info/entry_points.txt")]
+              assert ep_files and "[napari.manifest]" in zf.read(ep_files[0]).decode(), (
+                  f"missing [napari.manifest] in {wheel}"
+              )
+          (sdist,) = glob.glob("dist/*.tar.gz")
+          with tarfile.open(sdist) as tf:
+              assert any(n.endswith("/napari_nd2_loader/napari.yaml") for n in tf.getnames()), (
+                  f"missing napari.yaml in {sdist}"
+              )
+          print("manifest present in both distributions")
+          PY
 
       - name: Verify the built wheel
         # Shared with ci.yml, so a rehearsal on a pull request and the release
@@ -264,8 +326,14 @@ jobs:
 
   testpypi:
     # The rehearsal. Manual runs only, so a tag never reaches TestPyPI and a
-    # rehearsal never reaches PyPI.
-    if: github.event_name == 'workflow_dispatch'
+    # rehearsal never reaches PyPI. `always()` is required because upstream
+    # `guard` is skipped on workflow_dispatch, and a skip otherwise propagates
+    # down the dependency chain.
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.build.result == 'success' &&
+      github.event_name == 'workflow_dispatch'
     needs: [build]
     runs-on: ubuntu-latest
     environment: testpypi
@@ -294,9 +362,9 @@ jobs:
     # The EVENT as well as the ref. `workflow_dispatch` can be started on any ref
     # the repository has, tags included, so a gate reading `github.ref` alone
     # would let a rehearsal run by hand on `v0.1.0` upload 0.1.0 to the real
-    # PyPI. Only a tag PUSH publishes.
+    # PyPI. Only a tag PUSH publishes, and only after both build and full CI pass.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build]
+    needs: [build, ci]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -369,7 +437,14 @@ jobs:
     # Proves the Zenodo webhook fires on a release this workflow creates, without
     # risking a real one. The tag is deliberately not v*, so it can never start
     # the release path above. Delete it afterwards -- RELEASE.md says how.
-    if: github.event_name == 'workflow_dispatch' && inputs.zenodo_rehearsal
+    # `always()` is required because upstream `guard` is skipped on
+    # workflow_dispatch, and a skip otherwise propagates down the chain.
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.testpypi.result == 'success' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.zenodo_rehearsal
     needs: [testpypi]
     runs-on: ubuntu-latest
     permissions:
@@ -383,8 +458,8 @@ jobs:
           path: dist/
 
       - name: Create a throwaway release
-        # Not marked as a pre-release: Zenodo skips those, which would make the
-        # rehearsal prove nothing.
+        # Ordinary release matching the real release command above; delete both
+        # the throwaway release and its rehearsal-* tag right after verifying.
         env:
           GH_TOKEN: ${{ github.token }}
         run: >

@@ -27,9 +27,9 @@ import numpy as np
 import pytest
 from napari.components import ViewerModel
 
-from napari_nd2 import _bridge
-from napari_nd2._reader import _reader_bound_to
-from napari_nd2._registry import METADATA_KEY, TicketBook, registry, new_load_id
+from napari_nd2_loader import _bridge
+from napari_nd2_loader._reader import _reader_bound_to
+from napari_nd2_loader._registry import METADATA_KEY, TicketBook, registry, new_load_id
 
 
 @pytest.fixture(autouse=True)
@@ -288,7 +288,7 @@ class TestTheReaderSideOfTheTicket:
 
     def test_the_closure_holds_the_viewer_weakly(self) -> None:
         """An uncalled reader opens no ticket and keeps no viewer."""
-        from napari_nd2._registry import tickets
+        from napari_nd2_loader._registry import tickets
 
         viewer = ViewerModel()
         ref = weakref.ref(viewer)
@@ -308,7 +308,7 @@ class TestTheReaderSideOfTheTicket:
         leaves the ContextVar set, and every later read in the same context keeps
         appending to a list that has no owner.
         """
-        from napari_nd2._reader import _collector, _reader_bound_to
+        from napari_nd2_loader._reader import _collector, _reader_bound_to
 
         viewer = ViewerModel()
         read = _reader_bound_to(viewer)
@@ -324,9 +324,9 @@ class TestTheReaderSideOfTheTicket:
         The observer and the deferred open catch their own failures. Opening the
         ticket is the third place that has to.
         """
-        from napari_nd2._reader import _reader_bound_to
-        from napari_nd2._registry import tickets
+        from napari_nd2_loader._reader import _reader_bound_to
         from tests.test_reader_contract import SAMPLE
+        from napari_nd2_loader._registry import tickets
 
         if not SAMPLE.exists():
             pytest.skip("run scripts/download_samples.py for the real ND2 this needs")
@@ -358,7 +358,7 @@ class TestTheReaderSideOfTheTicket:
         if not SAMPLE.exists():
             pytest.skip("run scripts/download_samples.py for the real ND2 this needs")
 
-        from napari_nd2._registry import tickets
+        from napari_nd2_loader._registry import tickets
 
         viewer = ViewerModel()
         read = _reader_bound_to(viewer)
@@ -474,7 +474,7 @@ class TestOpeningTheDock:
 
         _bridge.show_prefilled(viewer, {"path": "a.nd2"})
 
-        assert viewer.window.calls == [("napari-nd2", None, False)]
+        assert viewer.window.calls == [("napari-nd2-loader", None, False)]
         assert inner.prefilled == [{"path": "a.nd2"}]
         assert viewer.window.dock.shown == 1
         assert viewer.window.dock.raised == 1
@@ -580,7 +580,7 @@ class TestEndToEnd:
 
     def _drop(self, monkeypatch, viewer, path):
         """What napari does with a drop, minus napari's own plumbing."""
-        from napari_nd2 import get_reader
+        from napari_nd2_loader import get_reader
 
         monkeypatch.setattr(_bridge, "_current_viewer", lambda: viewer)
         read = get_reader(path)
@@ -591,8 +591,8 @@ class TestEndToEnd:
         return layers
 
     def test_get_reader_returns_a_bound_reader_when_a_gui_is_up(self, qtbot, monkeypatch, sample) -> None:
-        from napari_nd2 import get_reader
-        from napari_nd2._reader import reader_function
+        from napari_nd2_loader import get_reader
+        from napari_nd2_loader._reader import reader_function
 
         viewer, _inner = self._viewer_with_window()
         monkeypatch.setattr(_bridge, "_current_viewer", lambda: viewer)
@@ -660,7 +660,7 @@ class TestEndToEnd:
         snapshot and the next Load compares a baseline it never took against a
         real one, and refuses a file nothing is wrong with.
         """
-        from napari_nd2._widget import ND2ReaderWidget
+        from napari_nd2_loader._widget import ND2ReaderWidget
 
         viewer, inner = self._viewer_with_window()
         self._drop(monkeypatch, viewer, sample)
@@ -681,9 +681,9 @@ class TestEndToEnd:
 
     def test_a_read_with_no_viewer_captured_stays_data_only(self, qtbot, monkeypatch, sample) -> None:
         """The narrow half of the guarantee. A script gets pixels and nothing else."""
-        from napari_nd2 import get_reader
-        from napari_nd2._reader import reader_function
-        from napari_nd2._registry import tickets
+        from napari_nd2_loader import get_reader
+        from napari_nd2_loader._reader import reader_function
+        from napari_nd2_loader._registry import tickets
 
         monkeypatch.setattr(_bridge, "_current_viewer", lambda: None)
         viewer, inner = self._viewer_with_window()
@@ -833,7 +833,7 @@ class TestTheBridgeSurvivesEveryRefusal:
         still legitimately pending: no registry group, no prefill, and a panel
         that cannot see its own layers.
         """
-        from napari_nd2._registry import tickets
+        from napari_nd2_loader._registry import tickets
 
         monkeypatch.setattr(_bridge, "_TICKET_TIMEOUT_MS", 10)
         viewer = ViewerModel()
@@ -879,8 +879,8 @@ import numpy as np
 from qtpy.QtWidgets import QApplication
 app = QApplication.instance() or QApplication([])
 from napari.components import ViewerModel
-from napari_nd2 import _bridge
-from napari_nd2._registry import TicketBook, new_load_id
+from napari_nd2_loader import _bridge
+from napari_nd2_loader._registry import TicketBook, new_load_id
 
 book = TicketBook()
 viewer = ViewerModel()

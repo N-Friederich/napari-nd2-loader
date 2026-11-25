@@ -48,6 +48,6 @@ repos:
         name: Generate README demo GIF
         entry: python docs/make_demo.py
         language: system
-        files: ^(napari_nd2/|docs/make_demo\.py)
+        files: ^(napari_nd2_loader/|docs/make_demo\.py)
         stages: [manual]
         pass_filenames: false

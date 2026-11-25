@@ -5,9 +5,10 @@ The committed README points at its images and files with repository-relative
 paths, ``docs/demo.gif``, so that github.com renders them for anyone who can
 see the repository, public or not. PyPI and napari-hub render the README
 detached from the repository, where a relative path resolves to nothing, so at
-build time every relative target becomes an absolute
-``raw.githubusercontent.com`` URL pinned to the release tag, and any such URL
-already in the file, pinned to whatever ref, is re-pointed at the same tag.
+build time every relative image becomes an absolute ``raw.githubusercontent.com``
+URL and every relative document link becomes a ``github.com/.../blob/...`` URL
+pinned to the release tag, and any such URL already in the file, pinned to
+whatever ref, is re-pointed at the same tag.
 
 Pinning to a ref rather than to ``main`` matters: a release's description page
 should keep showing the image that release shipped with, not whatever ``main``
@@ -30,15 +31,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 README = ROOT / "README.md"
-BASE = "https://raw.githubusercontent.com/N-Friederich/napari-nd2"
+RAW_BASE = "https://raw.githubusercontent.com/N-Friederich/napari-nd2-loader"
+BLOB_BASE = "https://github.com/N-Friederich/napari-nd2-loader/blob"
 
 # Markdown link and image targets that point into this repository, whether
 # written relative (anything that is not a URL with a scheme or an in-page
-# anchor) or as a raw.githubusercontent URL pinned to any ref. Matching both
-# forms is what makes a second run a no-op.
+# anchor) or already pinned to any ref. Matching both forms is what makes a
+# second run a no-op. Images use raw.githubusercontent.com so PyPI renders
+# them inline; document links use github.com/.../blob/... so clicking them on
+# PyPI opens rendered Markdown instead of raw text.
 TARGET = re.compile(
     r"(!?\[[^\]]*\]\()"
-    r"(?:https://raw\.githubusercontent\.com/N-Friederich/napari-nd2/[^/\s)]+/)?"
+    r"(?:(?:https://raw\.githubusercontent\.com/N-Friederich/napari-nd2-loader|https://github\.com/N-Friederich/napari-nd2-loader/blob)/[^/\s)]+/)?"
     r"(?![A-Za-z][A-Za-z0-9+.\-]*:|#)"
     r"([^)\s]+)(\))"
 )
@@ -49,9 +53,11 @@ def rewrite(text: str, ref: str) -> tuple[str, list[str]]:
     urls: list[str] = []
 
     def replace(match: re.Match[str]) -> str:
-        url = f"{BASE}/{ref}/{match.group(2)}"
+        prefix = match.group(1)
+        base = RAW_BASE if prefix.startswith("!") else BLOB_BASE
+        url = f"{base}/{ref}/{match.group(2)}"
         urls.append(url)
-        return f"{match.group(1)}{url}{match.group(3)}"
+        return f"{prefix}{url}{match.group(3)}"
 
     return TARGET.sub(replace, text), urls
 

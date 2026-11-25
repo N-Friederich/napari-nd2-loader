@@ -6,15 +6,29 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      skip_build:
+        description: Skip the CI build job when a caller builds its own release distributions.
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
 
 # A new push to a branch makes the in-flight run for that branch pointless.
+# Never cancel on a tag push (including when called from release.yml, where the
+# github context belongs to the caller workflow).
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   lint:
     runs-on: ubuntu-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
     steps:
       - uses: actions/checkout@v6
 
@@ -34,25 +48,45 @@ jobs:
       - name: pre-commit
         run: pre-commit run --all-files --show-diff-on-failure
 
+      # Validate the plugin manifest right beside lint so a broken napari.yaml
+      # fails fast without waiting for the wheel build job.
+      - name: Validate npe2 manifest
+        run: npe2 validate napari-nd2-loader
+
   test:
     name: ${{ matrix.os }} py${{ matrix.python-version }} napari-${{ matrix.napari }}${{ matrix.qt-binding && format(' {0}', matrix.qt-binding) || '' }}
     runs-on: ${{ matrix.os }}
     # Windows runners default to PowerShell. One shell everywhere keeps the
-    # `$(ls dist/*.whl)` and `$GITHUB_WORKSPACE` forms below working on all three.
+    # bash glob and `$GITHUB_WORKSPACE` forms below working on all three.
     defaults:
       run:
         shell: bash
     strategy:
       fail-fast: false
       matrix:
-        # Ubuntu carries the full sweep: every supported Python against both the
-        # declared napari floor and whatever is current. Those two are different
-        # majors with different rendering paths, so testing only one would leave
-        # half the supported range unexercised.
+        # Ubuntu carries the full sweep: Python 3.11-3.13 against both the
+        # declared napari floor (0.7.0) and whatever is current, plus explicit
+        # pinned cells below for 0.8.0, 0.9.0, 0.10.0 and Python 3.14.
         os: [ubuntu-latest]
         python-version: ["3.11", "3.12", "3.13"]
-        napari: [minimum, latest]
+        napari: ["0.7.0", "latest"]
         include:
+          # Pinned intermediate and newest napari releases, matching README's
+          # "Tested against" table so regressions on any supported minor line
+          # surface immediately rather than only at floor or latest.
+          - os: ubuntu-latest
+            python-version: "3.12"
+            napari: "0.8.0"
+          - os: ubuntu-latest
+            python-version: "3.12"
+            napari: "0.9.0"
+          - os: ubuntu-latest
+            python-version: "3.12"
+            napari: "0.10.0"
+          # Python 3.14 cell: napari and nd2 both ship 3.14-compatible wheels.
+          - os: ubuntu-latest
+            python-version: "3.14"
+            napari: latest
           # macOS and Windows differ in Qt and filesystem behaviour, not in how
           # napari versions behave, so one current combination each catches
           # platform problems without tripling the matrix.
@@ -64,7 +98,7 @@ jobs:
             napari: latest
           # An include whose matrix keys match an existing combination and only
           # adds keys is merged into that combination rather than becoming a job
-          # of its own, so this is the ubuntu/3.12/latest cell, not a ninth one.
+          # of its own, so this is the ubuntu/3.12/latest cell, not an extra one.
           # qtpy hides binding differences until it does not, so exactly one cell
           # runs PySide6 and the rest PyQt6. That same cell measures coverage,
           # which does not depend on the binding.
@@ -77,7 +111,7 @@ jobs:
       QT_QPA_PLATFORM: offscreen
       # The suite must import the installed wheel, never the checkout sitting
       # beside it. tests/conftest.py fails the session loudly if it does not.
-      NAPARI_ND2_REQUIRE_WHEEL: "1"
+      NAPARI_ND2_LOADER_REQUIRE_WHEEL: "1"
     steps:
       - uses: actions/checkout@v6
 
@@ -102,11 +136,16 @@ jobs:
       - name: Install the wheel and its test extra
         # The wheel, not `pip install -e .`: what CI exercises is the artifact
         # that would be published, not the tree that produced it.
-        run: pip install "$(ls dist/*.whl)[testing]"
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          test ${#wheels[@]} -eq 1
+          pip install "${wheels[0]}[testing]"
 
-      - name: Pin napari to the declared minimum
-        if: matrix.napari == 'minimum'
-        run: pip install "napari==0.7.0"
+      - name: Pin napari version
+        if: matrix.napari != 'latest'
+        run: pip install "napari==${{ matrix.napari }}"
 
       - name: Swap the Qt binding
         if: matrix.qt-binding == 'PySide6'
@@ -128,7 +167,7 @@ jobs:
         # so a stale cache can never satisfy a run that wants a different file.
         uses: actions/cache@v4
         with:
-          path: ${{ github.workspace }}/.data/napari-nd2
+          path: ${{ github.workspace }}/.data/napari-nd2-loader
           key: nd2-sample-ab054970ac2872e2
 
       - name: Fetch the ND2 sample
@@ -151,7 +190,7 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: >
           python -c "import pathlib, sys;
-          found = sorted(pathlib.Path('.data/napari-nd2').glob('*.nd2'));
+          found = sorted(pathlib.Path('.data/napari-nd2-loader').glob('*.nd2'));
           print('samples:', [p.name for p in found]);
           sys.exit(0 if found else 'the ND2 sample is missing, so the real-file tests would skip')"
 
@@ -159,20 +198,34 @@ jobs:
         if: matrix.coverage != true
         # From the temp directory, so the checkout is not on sys.path and the
         # installed wheel is what gets imported. Only one cell measures coverage,
-        # because eight measurements of it would say the same thing.
+        # because eleven measurements of it would say the same thing.
         working-directory: ${{ runner.temp }}
+        env:
+          # Isolate napari settings per run at step level (runner context is
+          # valid in step env, not in job-level env).
+          NAPARI_CONFIG: ${{ runner.temp }}/napari_ci_settings.yaml
         run: pytest "$GITHUB_WORKSPACE/tests" --import-mode=importlib
 
       - name: Test, with coverage
         if: matrix.coverage == true
         working-directory: ${{ runner.temp }}
         env:
+          # Isolate napari settings per run at step level.
+          NAPARI_CONFIG: ${{ runner.temp }}/napari_ci_settings.yaml
           # coverage.py reads its configuration from the working directory, and
           # that is deliberately not the checkout. Without this it never sees
           # pyproject at all: no branch coverage, and none of the path mapping
           # the report below depends on.
           COVERAGE_RCFILE: ${{ github.workspace }}/pyproject.toml
-        run: pytest "$GITHUB_WORKSPACE/tests" --import-mode=importlib --cov=napari_nd2 --cov-report=
+        run: pytest "$GITHUB_WORKSPACE/tests" --import-mode=importlib --cov=napari_nd2_loader --cov-report=
+
+      - name: Real-display Qt drop test (Linux Xvfb)
+        if: runner.os == 'Linux'
+        working-directory: ${{ runner.temp }}
+        run: >
+          xvfb-run -a -s "-screen 0 1280x960x24"
+          env -u QT_QPA_PLATFORM NAPARI_CONFIG="$RUNNER_TEMP/napari_drop_cfg.yaml"
+          pytest "$GITHUB_WORKSPACE/tests/test_real_drop_gui.py" --import-mode=importlib -v
 
       - name: Combine coverage and write the XML
         if: matrix.coverage == true
@@ -227,8 +280,8 @@ jobs:
 
           if workspace not in sources:
               sys.exit(f"::error::<source> is {sources}, not the repository root {workspace}")
-          if not any(name.startswith("napari_nd2/") for name in names):
-              sys.exit("::error::no repo-relative napari_nd2/ filenames -- the [tool.coverage.paths] mapping did not apply")
+          if not any(name.startswith("napari_nd2_loader/") for name in names):
+              sys.exit("::error::no repo-relative napari_nd2_loader/ filenames -- the [tool.coverage.paths] mapping did not apply")
           if root.get("branch-rate") in {None, "0"}:
               sys.exit("::error::no branch coverage in the report -- COVERAGE_RCFILE did not reach coverage.py")
           print("uploading coverage from this cell")
@@ -249,7 +302,10 @@ jobs:
   build:
     # The release rehearsal: everything the release workflow will do apart from
     # the upload, on every pull request, so a packaging break surfaces here
-    # rather than against a tag that cannot be taken back.
+    # rather than against a tag that cannot be taken back. Skipped when the
+    # caller passes skip_build: true (release.yml runs its own stricter
+    # tag-pinned build job and uploads `dist`).
+    if: ${{ inputs.skip_build != true }}
     runs-on: ubuntu-latest
     env:
       # Job-wide rather than on the import step alone: npe2 loads the plugin
@@ -325,6 +381,6 @@ jobs:
       - name: Upload the distributions
         uses: actions/upload-artifact@v4
         with:
-          name: dist
+          name: ci-dist
           path: dist/
           retention-days: 7

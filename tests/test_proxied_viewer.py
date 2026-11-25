@@ -30,11 +30,11 @@ import pytest
 from napari.components import ViewerModel
 from napari.utils._proxies import PublicOnlyProxy
 
-import napari_nd2._widget as widget_module
-from napari_nd2 import _files, _settings
-from napari_nd2._files import for_viewer
-from napari_nd2._widget import ND2ReaderWidget, _PairAlreadyLoaded
-from napari_nd2._registry import METADATA_KEY, registry
+import napari_nd2_loader._widget as widget_module
+from napari_nd2_loader import _files, _settings
+from napari_nd2_loader._files import for_viewer
+from napari_nd2_loader._widget import ND2ReaderWidget, _PairAlreadyLoaded
+from napari_nd2_loader._registry import METADATA_KEY, registry
 
 from ._fakes import make_nd2_class, patch_nd2_file
 
@@ -274,7 +274,11 @@ class TestTheBijectionCheckSpeaks:
                 ("position 0, channel 0 is held by 2 layers", "'a twin'"),
                 id="a pair held by two layers",
             ),
-            pytest.param(_wipe_the_record, ("carry no position and channel",), id="a layer with no record"),
+            pytest.param(
+                _wipe_the_record,
+                ("has lost its description", "left as it is", "Delete it from the layer list"),
+                id="a layer with no record",
+            ),
         ],
     )
     def test_it_names_a_pair_two_layers_of_one_group_hold(self, qtbot, monkeypatch, corrupt, phrases) -> None:
@@ -568,8 +572,8 @@ class TestTheRestOfThePanelUnderTheProxy:
         object, so the two doors key the same registry group and the panel owns
         what the reader registered.
         """
-        from napari_nd2._files import for_viewer
-        from napari_nd2._registry import tickets
+        from napari_nd2_loader._files import for_viewer
+        from napari_nd2_loader._registry import tickets
 
         _widget, viewer = _panel(qtbot, monkeypatch)
         load_id = "sealed-by-the-reader"
@@ -702,8 +706,8 @@ class TestTheRestOfThePanelUnderTheProxy:
         layer between ours is what takes the branch that moves them one pair at a
         time rather than in one call.
         """
-        from napari_nd2._files import user_rows, for_viewer
-        from napari_nd2._registry import tickets
+        from napari_nd2_loader._files import user_rows, for_viewer
+        from napari_nd2_loader._registry import tickets
 
         _, viewer = _panel(qtbot, monkeypatch)
         load_id = "sealed-around-a-stranger"

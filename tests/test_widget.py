@@ -13,11 +13,11 @@ import types
 import numpy as np
 import pytest
 
-_widget = pytest.importorskip("napari_nd2._widget")
+_widget = pytest.importorskip("napari_nd2_loader._widget")
 
-from napari_nd2 import _settings  # noqa: E402
-from napari_nd2._utils import max_3d_texture_size  # noqa: E402
-from napari_nd2._widget import ND2ReaderWidget  # noqa: E402
+from napari_nd2_loader import _settings  # noqa: E402
+from napari_nd2_loader._utils import max_3d_texture_size  # noqa: E402
+from napari_nd2_loader._widget import ND2ReaderWidget  # noqa: E402
 
 from ._fakes import FakeViewer, make_nd2_class  # noqa: E402
 
@@ -150,7 +150,7 @@ def test_metadata_shows_the_file_shape_without_phantom_axes(qtbot, monkeypatch) 
     widget.set_path("/data/sample.nd2")
 
     axes_line = widget._axes_label.text()
-    assert axes_line.startswith("Y 8 · X 6")
-    assert "uint16" in axes_line
-    for absent in ("T ", "Z ", "C ", "P "):
-        assert absent not in axes_line, f"{absent.strip()} is not in this file"
+    assert "6 \u00d7 8 pixels" in axes_line
+    assert "16-bit" in axes_line
+    for absent in ("slice", "frame", "channel", "position"):
+        assert absent not in axes_line, f"{absent} is not in this file"

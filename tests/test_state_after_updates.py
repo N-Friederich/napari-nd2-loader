@@ -22,13 +22,13 @@ import numpy as np
 import pytest
 from napari.components import ViewerModel
 
-import napari_nd2._core as core_module
-import napari_nd2._utils as utils_module
-import napari_nd2._widget as widget_module
-from napari_nd2 import _files, _settings
-from napari_nd2._files import for_viewer
-from napari_nd2._widget import ND2ReaderWidget, _ElidingButton
-from napari_nd2._registry import registry
+import napari_nd2_loader._core as core_module
+import napari_nd2_loader._utils as utils_module
+import napari_nd2_loader._widget as widget_module
+from napari_nd2_loader import _files, _settings
+from napari_nd2_loader._files import for_viewer
+from napari_nd2_loader._widget import ND2ReaderWidget, _ElidingButton
+from napari_nd2_loader._registry import registry
 
 from ._fakes import make_nd2_class, patch_nd2_file
 from ._invariants import check, orphans, check_all, violations
@@ -41,7 +41,7 @@ PINNED_FREE_BYTES = 64 * 1024**3
 CHANNEL_NAMES = ("Blank", "cy5", "Blank", "mCherry", "GFP", "Blank", "DAPI", "Blank")
 
 #: The real ND2 the reader needs, since it opens files with the real nd2 module.
-SAMPLE = pathlib.Path(__file__).resolve().parent.parent / ".data" / "napari-nd2" / "header_test1.nd2"
+SAMPLE = pathlib.Path(__file__).resolve().parent.parent / ".data" / "napari-nd2-loader" / "header_test1.nd2"
 
 
 @pytest.fixture(autouse=True)
@@ -419,8 +419,8 @@ class TestTheCheckerItself:
         group during a removal, so with one on the viewer there is no moment at
         which the bookkeeping is stale for the checker to see.
         """
-        from napari_nd2._files import Recipe, FileEntry, Selection, for_viewer
-        from napari_nd2._registry import METADATA_KEY, LayerRecord, new_load_id
+        from napari_nd2_loader._files import Recipe, FileEntry, Selection, for_viewer
+        from napari_nd2_loader._registry import METADATA_KEY, LayerRecord, new_load_id
 
         viewer = ViewerModel()
         load_id = new_load_id()
@@ -597,8 +597,8 @@ class TestASecondOpenOfTheSamePath:
         """
         from qtpy.QtWidgets import QPushButton
 
-        from napari_nd2._reader import _collector, reader_function
-        from napari_nd2._registry import tickets
+        from napari_nd2_loader._reader import _collector, reader_function
+        from napari_nd2_loader._registry import tickets
 
         if not SAMPLE.exists():
             pytest.skip("run scripts/download_samples.py for the real ND2 this needs")

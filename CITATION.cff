@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-title: napari-nd2
+title: napari-nd2-loader
 message: If you use this software, please cite it using these metadata.
 type: software
 authors:
@@ -28,12 +28,13 @@ authors:
 # into the Zenodo record as if it were real. Uncomment a line and put the real
 # identifier in; leave it out entirely if there is none.
 abstract: >-
-  A napari plugin for reading Nikon ND2 files through an interactive dock widget,
-  with per-channel and per-position layer splitting, a lazy or eager loading
-  strategy chosen against available memory, and a pixel/micron scale toggle for
-  workflows that annotate in pixel coordinates.
-repository-code: https://github.com/N-Friederich/napari-nd2
-url: https://github.com/N-Friederich/napari-nd2
+  A napari plugin for reading Nikon ND2 files through an interactive dock panel,
+  with per-channel and per-position selection, virtual-stack or in-memory
+  loading chosen against free RAM, wavelength-based composite display and
+  multi-position galleries, and per-file switching between pixel and micrometre
+  coordinates in place without rebuilding layers.
+repository-code: https://github.com/N-Friederich/napari-nd2-loader
+url: https://github.com/N-Friederich/napari-nd2-loader
 license: Apache-2.0
 version: 0.1.0
 # Must equal the date the vX.Y.Z tag is pushed, and the release workflow refuses

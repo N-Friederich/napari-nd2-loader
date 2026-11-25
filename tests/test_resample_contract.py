@@ -12,9 +12,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-import napari_nd2._widget as widget_module
-from napari_nd2 import _settings
-from napari_nd2._widget import ND2ReaderWidget
+import napari_nd2_loader._widget as widget_module
+from napari_nd2_loader import _settings
+from napari_nd2_loader._widget import ND2ReaderWidget
 
 from ._fakes import FakeViewer, make_nd2_class, patch_nd2_file
 
@@ -137,7 +137,7 @@ def test_an_axis_driven_to_one_sample_is_refused_rather_than_invented(qtbot, mon
     assert np.asarray(layer.data).shape[0] == 4
     assert layer.metadata["physical_scale"][0] == pytest.approx(2.0)
     assert "Z" in widget._resample_warning_label.text()
-    assert "unresampled" in widget._resample_warning_label.text()
+    assert "only one slice" in widget._resample_warning_label.text()
 
 
 def test_an_axis_of_one_sample_is_refused_at_the_helper(qtbot, monkeypatch) -> None:
@@ -149,7 +149,7 @@ def test_an_axis_of_one_sample_is_refused_at_the_helper(qtbot, monkeypatch) -> N
     any shape and a silently invented voxel size is what it prevents. Pinned at
     the helper rather than through a load, because no load can reach it.
     """
-    from napari_nd2._utils import degenerate_axes, centre_to_centre_factors
+    from napari_nd2_loader._utils import degenerate_axes, centre_to_centre_factors
 
     assert degenerate_axes((1, 8, 6), [4.0, 1.0, 1.0]) == [0]
     assert centre_to_centre_factors((1, 8, 6), (4, 8, 6))[0] == 1.0

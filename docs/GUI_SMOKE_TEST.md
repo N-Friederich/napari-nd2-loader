@@ -1,173 +1,177 @@
 # GUI smoke test
 
-Everything below needs a real napari window. The automated suite drives a
-`ViewerModel` offscreen and stands in for the window, because a real
-`napari.Viewer` segfaults under `QT_QPA_PLATFORM=offscreen` on the development
-machine. A real window does work there against the Mac's own window
-server, with that variable unset, and `docs/make_demo.py` records the README
-media that way. What the suite covers is the reader, the insertion, the ticket,
-ownership, the prefill and the two-file case on real data. It does not cover
-dock creation, `show()`, `raise_()`, focus, a real drag-and-drop, or which viewer
-a drop is assigned to when two windows are open. Those are marked
-CONFIGURED_NOT_OBSERVED in the ledger and this is how they get observed.
+Everything below needs a real napari window. The automated unit suite drives a
+`ViewerModel` offscreen, while `tests/test_real_drop_gui.py` runs an automated
+synthetic `QDropEvent` drop in a real window (and under Xvfb on Linux CI). What
+cannot be simulated synthetically is an OS Finder/Explorer drag-and-drop, focus
+behaviour across two real windows, and visual inspection of dock appearance.
 
-Run it by hand before a release, and after any change to `_bridge.py`,
-`_reader.py::get_reader` or the widget's `prefill`.
+Run this checklist by hand before a release, and after any change to
+`_bridge.py`, `_reader.py::get_reader`, `_display.py`, or `_widget.py::prefill`.
 
 ## Before you start
 
-    /opt/homebrew/anaconda3/envs/napari/bin/python -c "import napari_nd2; print(napari_nd2.__file__)"
+```bash
+python -c "import napari_nd2_loader; print(napari_nd2_loader.__file__)"
+```
 
 Confirm the path is the copy you mean to test. A non-editable install in
-site-packages shadows a checkout silently, which has cost this project a session
-before. Then launch napari with no plugin preloaded:
+site-packages shadows a checkout silently. Then launch napari with no plugin
+preloaded:
 
-    /opt/homebrew/anaconda3/envs/napari/bin/napari
+```bash
+napari
+```
 
-You need at least one ND2. `python scripts/download_samples.py` fetches one.
+You need at least one multi-position ND2 file. `python scripts/download_samples.py`
+fetches `header_test1.nd2`, and `python docs/make_demo.py` caches the Zenodo
+multi-position stack `StainingA_SphereCtrl_006.nd2` under `.data/napari-nd2-loader/`.
 
-Record the napari version, the plugin version and the operating system with your
-results. An answer without them is not an observation.
+If a real Finder drag ever stalls or freezes on macOS, capture a main-thread
+stack trace while stalled (for example with `py-spy dump --pid <pid>` or Python's
+`faulthandler`) and attach it to a bug report.
+
+Record the napari version, the plugin version, and the operating system with
+your results.
 
 ---
 
-## 1. One file, dropped
+## 1. Real Finder/Explorer drag of one multi-position file
 
-**Do:** drag a single `.nd2` from a file manager onto the canvas.
+**Do:** drag a multi-position `.nd2` (such as `StainingA_SphereCtrl_006.nd2` or
+your own multi-position stack) from Finder or File Explorer onto the napari
+canvas.
 
 **Look for:**
 
-1. The image appears, one layer per channel of the first position, named
-   `<file>_<channel>`.
-2. The **ND2 Loader** dock appears **once**, on the right.
-3. It is filled in: the path field shows the file, Axes and Voxel size describe
-   it, the position list has the first position ticked and no other, and every
-   channel is ticked except any whose name reads blank.
-4. The memory and summary lines quote figures for that file, not dashes.
+1. The drop completes promptly without stalling the event loop.
+2. The first position loads, one layer per kept channel, named
+   `<file>_<channel>` when position 0 is unnamed (or `<file>_pos0 · <name>_<channel>`
+   when the file names positions in its XY-position loop), shown as an additive
+   composite over an opaque base in wavelength colours with sampled initial
+   contrast limits and full dtype slider range (0 to 65535 on 16-bit stacks) on
+   scalar channels (for `StainingA`, `mCherry` magenta over `Cy5` cyan, with
+   `Black [C0]` and `Black [C2]` left unticked).
+3. The **ND2 Loader** dock appears **once** on the right, filled in for that
+   file: the file list shows the file, the **What is in it** section shows size,
+   bit depth, pixel/Z spacing, and objective and acquisition date when recorded,
+   `pos0` (or `pos0 · <name>`) is ticked, **Units** is set to **Pixels**,
+   **Advanced: resize the image** is collapsed, and the main button reads
+   **Update**.
+4. The memory and summary lines quote figures in MB or GB, not dashes.
 
-**Failure:** no dock. Two docks. A dock that is empty or still describes another
-file. The wrong position ticked, or layers from a position other than the first.
-Any traceback in the console, or a notification you did not expect, is a failure
-even if the pixels look right.
-
----
-
-## 2. Close the dock, drop again
-
-**Do:** close the ND2 Loader dock with its x. Drag the same file in again.
-
-**Look for:** the dock comes back, filled in for the new drop, and there is still
-exactly one of it.
-
-**Failure:** two docks side by side, or a second tab of the same widget. napari
-returns an already-registered dock rather than building another, and the plugin
-calls `show()` and `raise_()` on what it gets back. Duplication would mean that is
-not happening.
-
-**Also try:** collapse the dock to a tab behind another plugin's panel, then drop
-again. It should come to the front. If it stays behind, `raise_()` is not
-reaching it.
+**Failure:** window hang or multi-second freeze, no dock, two docks, an empty
+dock, positions beyond `pos0` loaded, blank channels loaded on top, or any
+unexpected traceback or notification.
 
 ---
 
-## 3. Two files, one after another
+## 2. Gallery and per-file Units through Update
 
-**Do:** drop file A. Wait for it to finish. Drop file B.
+**Do:** tick a second position (`pos1`) and click **Update**. Then select
+**Calibrated (µm)** under **Units** and click **Update** again. Switch napari to
+3D and tilt the stack.
 
 **Look for:**
 
-1. Both files' layers are in the viewer. Nothing from A was removed.
-2. The dock is filled in from **B**, the one that finished last.
-3. Select a layer from A and read the line under **Already-loaded layers**: it
-   names A's file and counts A's layers. Select one of B's: it names B.
+1. Clicking **Update** after ticking `pos1` adds the second position without
+   rebuilding `pos0`, copies each channel's current contrast limits onto `pos1`
+   so both tiles match by eye, turns napari's grid **gallery on automatically**
+   (`pos0` and `pos1` side by side), and refits the camera so both tiles are
+   fully visible.
+2. Clicking **Update** after selecting **Calibrated (µm)** rescales the layers
+   in place without rebuilding them, refits the camera, and switches the scale
+   bar to `µm` (no spurious "Inconsistent units" toast).
+3. Switching to 3D shows true physical Z proportions.
+4. Unticking `pos1` and pressing **Update** turns the gallery off, refits the
+   camera, and restores napari's normal grid stride (clicking napari's grid
+   button shows channels in separate tiles with no "stride too large" warning).
 
-**Failure:** A's layers gone or replaced. The panel describing A after B landed.
-The units line counting layers from both files as one group.
-
-**Then try:** drop A and B together in one drag, without Shift. Both should load
-as two separate groups and the dock should appear once, not twice.
-
-**And:** drop A and B together **with Shift held**. That is a stacking request and
-is refused, with a message naming the files and saying to open them separately.
-No layers should appear. A partial load here is a failure.
-
----
-
-## 4. From napari's own console
-
-**Do:** open the IPython console in napari (the `>_` button) and run
-
-    viewer.open("/full/path/to/file.nd2", plugin=None)
-
-**Look for:** the layers arrive AND the dock opens prefilled, exactly as for a
-drop.
-
-This is deliberate and is worth confirming rather than assuming. A programmatic
-open on the GUI thread is indistinguishable from a drop at the reader boundary,
-so the plugin does not try to tell them apart. If you would rather it stayed
-quiet here, that is a design change, not a bug report.
-
-**Then:**
-
-    viewer.open("/full/path/to/file.nd2")
-
-**Look for:** a `ValueError` from napari before any plugin runs. That is upstream:
-`ViewerModel.open` defaults to `plugin='napari'`. It is not this plugin failing.
+**Failure:** gallery does not turn on, tiles are cropped after Update, layers
+flicker/rebuild on unit switch, scale bar does not update, or stale stride
+warning appears after leaving gallery mode.
 
 ---
 
-## 5. Two viewers, the documented limit
+## 3. Close the dock, drop again
 
-**Do:** from the console, run
+**Do:** close the **ND2 Loader** dock with its close button. Drag the same file
+in again.
 
-    import napari
-    second = napari.Viewer()
+**Look for:** the dock comes back filled in for the new drop, and there is still
+exactly one dock.
 
-Arrange both windows so you can see them. Click the **first** viewer to focus it,
-then drag a file onto the **second**.
-
-**Look for:** which viewer gets the layers, and which one gets the dock.
-
-**What is known:** the plugin captures the viewer from `napari.current_viewer()`
-at the moment npe2 probes the file, and `current_viewer()` follows the most
-recently active main window. Ownership, the prefill and the warning lines are all
-per viewer and are correct for whichever viewer is captured. What is NOT
-established is whether napari's drop handling makes the target window current
-before the probe runs. If it does not, a drop onto an unfocused second viewer
-puts its layers in one window and its dock in the other.
-
-**Record whichever happens.** If they diverge, that is the two-viewer limit and it
-belongs in the README as a stated limitation, because there is no reliable way
-for a reader to learn which window asked. If they agree, say so and the row can
-be closed.
+**Also try:** collapse the dock behind another tab, then drop again. It should
+come to the front via `raise_()`.
 
 ---
 
-## 6. The two warning lines
+## 4. Two files, one after another
 
-**Do:** with an ND2 loaded, add an annotation layer of any kind from napari's own
-buttons (Points is quickest). Then delete it again.
+**Do:** drop file A, wait for it to finish, then drop file B.
 
-**Look for:** a line above the **px | µm** control appears, in amber with a
-warning icon, saying how many annotation layers there are and that they are not
-transformed with ND2 images. It goes when the layer does.
+**Look for:**
 
-**Failure:** the line does not appear. It appears but stays after the layer is
-deleted. It claims the annotations belong to the image.
+1. Both files' layers are in the viewer. Nothing from A is removed.
+2. The dock switches to **B**, the one that finished last, with **Units** set to
+   **Pixels** for B even if A was switched to **Calibrated (µm)**.
+3. Clicking file A's row in the file list restores A's selection and **Units**
+   radio. If A is in micrometres and B is in pixels, the state line notes the
+   mixed units.
+4. Drop A and B together without Shift: both load as separate rows/groups and
+   the dock opens once.
+5. Drop A and B together **with Shift held**: refused with a clear message
+   naming the files, and no partial layers appear.
 
-**Do:** load a large file lazily, one where the summary line says a 3D switch
-would pull a large fraction of free memory.
+---
 
-**Look for:** a second amber line under the summary saying what a switch to 3D
-would read and what share of free memory that is.
+## 5. From napari's IPython console
 
-**Failure:** the line appears for a small file, or is absent for one that would
-read most of the machine's memory.
+**Do:** open napari's console (`>_`) and run:
+
+```python
+viewer.open("/full/path/to/file.nd2", plugin="napari-nd2-loader")
+```
+
+**Look for:** the layers arrive and the dock opens prefilled, matching a drop.
+
+On napari 0.7, also confirm that bare `viewer.open("/full/path/to/file.nd2")`
+raises `ValueError` from napari before any plugin runs (upstream default
+`plugin="napari"`).
+
+---
+
+## 6. Two viewers (documented behaviour)
+
+**Do:** from the console, run `import napari; second = napari.Viewer()`. Arrange
+both windows side by side, click the **first** viewer to focus it, then drag a
+file onto the **second** viewer.
+
+**Look for:** record which viewer receives the layers and which receives the
+dock. Because `get_reader` captures `napari.current_viewer()` at probe time, if
+the OS/napari does not activate the drop-target window before probing, layers
+and dock can split across windows. Record what your platform does.
+
+---
+
+## 7. Warning lines (drawn layers and 3D virtual stack)
+
+**Do:** with an ND2 loaded, add a Points or Labels layer from napari's layer
+buttons, then delete it.
+
+**Look for:** an amber warning line appears under **How to load** naming the
+count of drawn layers and stating that they do not follow ND2 images when units
+change. It disappears when the drawn layer is removed.
+
+**Do:** select **Use virtual stack** on a large 3D file (or a file whose 3D
+volume is a large fraction of free RAM).
+
+**Look for:** the summary line quotes the 3D volume size, and an amber warning
+line appears when switching to 3D would consume a large share of free memory.
 
 ---
 
 ## Reporting
 
-For each numbered section: PASS, FAIL, or NOT RUN, with the napari version, the
-plugin version, the OS, and what you actually saw. A section you did not run is
-NOT RUN, not PASS. That distinction is the whole point of this file.
+For each numbered section record: **PASS**, **FAIL**, or **NOT RUN**, with the
+napari version, plugin version, OS, and what you observed.

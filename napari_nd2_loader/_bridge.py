@@ -41,7 +41,7 @@ _TICKET_TIMEOUT_MS = 30_000
 
 #: The plugin name npe2 knows this by. Used only to ask napari for our own dock
 #: widget, never to look one up by title.
-_PLUGIN = "napari-nd2"
+_PLUGIN = "napari-nd2-loader"
 
 
 @dataclass
@@ -275,6 +275,11 @@ def arm_timeout(viewer, load_ids: list[str]) -> None:
                 TimeoutError("no layers arrived"),
                 expected=True,
             )
+            # The read paused the gallery for a batch that never landed.
+            with contextlib.suppress(Exception):
+                from ._display import refresh
+
+                refresh(target)
 
     QTimer.singleShot(_TICKET_TIMEOUT_MS, give_up)
 

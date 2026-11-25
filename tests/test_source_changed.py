@@ -23,14 +23,14 @@ import dask
 import numpy as np
 import pytest
 
-from napari_nd2 import SourceChangedError
-from napari_nd2._core import stamp_file, check_unchanged, read_file_facts
-from napari_nd2._reader import _arrays_for_first_position
-from napari_nd2._widget import ND2ReaderWidget
+from napari_nd2_loader import SourceChangedError
+from napari_nd2_loader._core import stamp_file, check_unchanged, read_file_facts
+from napari_nd2_loader._reader import _arrays_for_first_position
+from napari_nd2_loader._widget import ND2ReaderWidget
 
 from ._fakes import FakeViewer
 
-SAMPLE = Path(__file__).resolve().parent.parent / ".data" / "napari-nd2" / "header_test1.nd2"
+SAMPLE = Path(__file__).resolve().parent.parent / ".data" / "napari-nd2-loader" / "header_test1.nd2"
 
 needs_sample = pytest.mark.skipif(
     not SAMPLE.exists(),
@@ -151,7 +151,7 @@ class TestTheReaderRefusesAReplacedFile:
         A single stamp taken before the open would describe a file that was
         already gone by the time the description finished.
         """
-        import napari_nd2._core as core
+        import napari_nd2_loader._core as core
 
         real = core.nd2.ND2File
 
@@ -270,10 +270,10 @@ class TestTheExceptionIsAPublicContract:
 
     def test_it_is_importable_from_the_package_root(self) -> None:
         """Exported, and an OSError, so a caller who already handles unreadable files handles this too."""
-        import napari_nd2
+        import napari_nd2_loader
 
-        assert "SourceChangedError" in napari_nd2.__all__
-        from napari_nd2 import SourceChangedError as exported
+        assert "SourceChangedError" in napari_nd2_loader.__all__
+        from napari_nd2_loader import SourceChangedError as exported
 
         assert exported is SourceChangedError
         assert issubclass(SourceChangedError, OSError)
@@ -332,11 +332,11 @@ class TestTheExceptionIsAPublicContract:
         """
         import pathlib as _pathlib
 
-        import napari_nd2
+        import napari_nd2_loader
 
         # The package as imported, so this walks the copy under test and finds it
         # at all when the suite runs from a wheel outside the checkout.
-        package = _pathlib.Path(napari_nd2.__file__).resolve().parent
+        package = _pathlib.Path(napari_nd2_loader.__file__).resolve().parent
         sources = sorted(package.glob("*.py"))
         assert sources, f"no package sources found under {package}, so this scan would prove nothing"
         offenders = []
@@ -458,7 +458,7 @@ class TestTruncationUnderALiveLazyLayer:
         """
         from napari.components import ViewerModel
 
-        from napari_nd2._reader import reader_function
+        from napari_nd2_loader._reader import reader_function
 
         layers = reader_function(str(live))
         viewer = ViewerModel()
@@ -490,8 +490,19 @@ class TestTruncationUnderALiveLazyLayer:
         with pytest.raises(SourceChangedError):
             np.asarray(arr[0, 0])
 
-        wanted = str(live)
-        still_open = [f.path for f in psutil.Process().open_files() if f.path == wanted]
+        def _matches(candidate: str) -> bool:
+            cleaned = candidate[4:] if candidate.startswith("\\\\?\\") else candidate
+            try:
+                if Path(cleaned).samefile(live):
+                    return True
+            except OSError:
+                pass
+            try:
+                return os.path.normcase(str(Path(cleaned).resolve())) == os.path.normcase(str(live.resolve()))
+            except OSError:
+                return cleaned.lower() == str(live).lower()
+
+        still_open = [f.path for f in psutil.Process().open_files() if _matches(f.path)]
         assert still_open == [], still_open
 
     def test_an_unstamped_path_is_not_wrapped(self) -> None:
@@ -502,7 +513,7 @@ class TestTruncationUnderALiveLazyLayer:
         """
         import dask.array as da
 
-        from napari_nd2._core import guard_blocks
+        from napari_nd2_loader._core import guard_blocks
 
         lazy = da.zeros((4, 4), chunks=(2, 2))
         eager = np.zeros((4, 4))
@@ -564,7 +575,7 @@ def test_the_default_consequence_still_reads_as_a_load() -> None:
     """
     import inspect
 
-    from napari_nd2._core import check_unchanged as checked
+    from napari_nd2_loader._core import check_unchanged as checked
 
     assert inspect.signature(checked).parameters["consequence"].default == "nothing was loaded"
 
@@ -627,15 +638,23 @@ class TestTheChecksThatFireBeforeAnythingIsSpent:
                 _replace(live)
 
             def asarray(self, *args, **kwargs):
-                reads.append(True)
+                reads.append("asarray")
                 return super().asarray(*args, **kwargs)
+
+            def to_dask(self, *args, **kwargs):
+                reads.append("to_dask")
+                return super().to_dask(*args, **kwargs)
+
+            def read_frame(self, *args, **kwargs):
+                reads.append("read_frame")
+                return super().read_frame(*args, **kwargs)
 
         monkeypatch.setattr(nd2, "ND2File", Swapping)
 
         with pytest.raises(SourceChangedError):
             _arrays_for_first_position(str(live), facts, lazy=False)
 
-        assert reads == [], "the whole file was read into memory for a file that had already changed"
+        assert reads == [], "pixels or graphs were read for a file that had already changed"
 
 
 #: Calls whose f-strings go to a logger rather than to a user. A path there is

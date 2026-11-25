@@ -1,1 +1,1 @@
-"""Test package for napari-nd2."""
+"""Test package for napari-nd2-loader."""

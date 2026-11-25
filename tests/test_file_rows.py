@@ -18,11 +18,11 @@ import pytest
 from qtpy.QtWidgets import QLabel, QMessageBox, QPushButton
 from napari.components import ViewerModel
 
-import napari_nd2._widget as widget_module
-from napari_nd2 import _files, _settings
-from napari_nd2._files import for_viewer
-from napari_nd2._widget import ND2ReaderWidget
-from napari_nd2._registry import METADATA_KEY, registry
+import napari_nd2_loader._widget as widget_module
+from napari_nd2_loader import _files, _settings
+from napari_nd2_loader._files import for_viewer
+from napari_nd2_loader._widget import ND2ReaderWidget
+from napari_nd2_loader._registry import METADATA_KEY, registry
 
 from ._fakes import make_nd2_class, patch_nd2_file
 
@@ -182,57 +182,62 @@ class TestClickingARowChangesNothingElse:
         assert {id(layer): registry.load_id_of(viewer, layer) for layer in viewer.layers} == load_ids_before
         assert registry.groups(viewer) == groups_before
 
-    def test_the_flag_stops_it_even_with_no_blocker_on_the_button(self, qtbot, monkeypatch) -> None:
-        """Two things guard this, and each is pinned on its own.
+    def test_the_flag_stops_it_even_with_no_blocker_on_the_radio(self, qtbot, monkeypatch) -> None:
+        """Two things guard hydration, and toggling a row's radio never mutates the session default.
 
-        The signal blockers stop a press reaching the slot at all, and the
-        hydrating flag stops the slot acting if one gets through. Driving them
-        together proves only that at least one of the two works. The press is
-        really delivered here, in the middle of the hydration, and delivered
-        again once the panel is settled, so the flag is not proved on a dead
-        button.
+        The signal blockers stop a toggle reaching the slot at all, and the
+        hydrating flag stops ``_on_units_radio_toggled`` recalculating labels
+        mid-hydration if one gets through. Toggling a file's radio updates only
+        that file row and leaves ``_settings.use_physical_scale`` untouched.
         """
         widget, viewer = self._two_open(qtbot, monkeypatch, [], [])
-        scales = [tuple(layer.scale) for layer in viewer.layers]
-        acted: list = []
-        real_now = widget._apply_scale_to_group_now
-        monkeypatch.setattr(
-            widget,
-            "_apply_scale_to_group_now",
-            lambda physical: (acted.append(physical), real_now(physical))[0],
-        )
-        # The blockers are taken off this one control, so only the flag is left.
+        assert widget._settings.use_physical_scale is False
+        recalc_during_hydration: list[bool] = []
+        recalc_after: list[bool] = []
+        real_update = widget._update_result_shape_labels
+
+        def spy_update():
+            if widget._hydrating:
+                recalc_during_hydration.append(True)
+            else:
+                recalc_after.append(True)
+            return real_update()
+
+        monkeypatch.setattr(widget, "_update_result_shape_labels", spy_update)
+        # The blockers are taken off the units radios, so only the flag is left.
         every = widget._every_control
         monkeypatch.setattr(
             widget,
             "_every_control",
-            lambda: [c for c in every() if c not in (widget._unit_px_button, widget._unit_um_button)],
+            lambda: [c for c in every() if c not in (widget._units_pixels_radio, widget._units_physical_radio)],
         )
         real_apply = widget._apply_selection
-        monkeypatch.setattr(
-            widget,
-            "_apply_selection",
-            lambda selection: (widget._unit_um_button.click(), real_apply(selection))[1],
-        )
+        radio_calls_during_apply: list[bool] = []
+
+        def spy_apply(selection):
+            recalc_during_hydration.clear()
+            widget._units_physical_radio.setChecked(True)
+            radio_calls_during_apply.extend(recalc_during_hydration)
+            return real_apply(selection)
+
+        monkeypatch.setattr(widget, "_apply_selection", spy_apply)
 
         widget._show_entry(for_viewer(viewer).entries()[0])
 
-        assert acted == [], "with no blocker on it, nothing stopped the control acting"
-        assert [tuple(layer.scale) for layer in viewer.layers] == scales
+        assert radio_calls_during_apply == [], (
+            "hydrating flag must stop _on_units_radio_toggled calling _update_result_shape_labels"
+        )
+        assert widget._settings.use_physical_scale is False, "hydration never rewrites the session default"
 
-        # The positive control: the same press does work once the flag is down.
-        widget._unit_um_button.click()
-
-        assert acted == [True]
+        # Positive control: toggling the radio once hydration ends refreshes labels
+        # for this file row only, without mutating the viewer's session default.
+        recalc_after.clear()
+        widget._units_physical_radio.setChecked(True)
+        assert recalc_after, "toggling after hydration updates the file's labels"
+        assert widget._settings.use_physical_scale is False, "per-file radio never mutates the session default"
 
     def test_the_blockers_stop_the_handlers_that_do_not_check_the_flag(self, qtbot, monkeypatch) -> None:
-        """The other half of the pair, and it is not redundant.
-
-        Putting a remembered selection back sets the units radio, which emits
-        toggled, whose handler writes the viewer's settings. That handler does
-        not consult the hydrating flag, so the blockers are the only thing
-        between showing a file and quietly rewriting a setting for it.
-        """
+        """Restoring a row's units radio under blockers keeps the session default untouched."""
         widget, viewer = self._two_open(qtbot, monkeypatch, [], [])
         assert widget._settings.use_physical_scale is False, "the state this starts from"
         first = for_viewer(viewer).entries()[0]
@@ -301,8 +306,8 @@ def test_a_dropped_file_reaches_the_list(qtbot, monkeypatch) -> None:
     or not the reader stamped the layer: the row comes from the registry, never
     from a layer record.
     """
-    from napari_nd2._files import for_viewer
-    from napari_nd2._registry import tickets, registry
+    from napari_nd2_loader._files import for_viewer
+    from napari_nd2_loader._registry import tickets, registry
 
     viewer = ViewerModel()
     widget, _same = _panel(qtbot, monkeypatch, viewer=viewer)
@@ -344,8 +349,8 @@ def test_a_drop_settles_the_memory_question_for_its_group(qtbot, monkeypatch) ->
     """
     import dask.array as da
 
-    from napari_nd2._files import for_viewer
-    from napari_nd2._registry import tickets
+    from napari_nd2_loader._files import for_viewer
+    from napari_nd2_loader._registry import tickets
 
     viewer = ViewerModel()
     _widget_for_this_viewer, _same = _panel(qtbot, monkeypatch, viewer=viewer)

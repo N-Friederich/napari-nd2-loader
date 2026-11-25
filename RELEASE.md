@@ -1,4 +1,4 @@
-# Releasing napari-nd2
+# Releasing napari-nd2-loader
 
 Everything here has been built and tested. Nothing has been fired.
 
@@ -7,48 +7,58 @@ does the rest, and stops at the first thing that disagrees.
 
 ---
 
-## The repository this history starts in
+## The repository and remote setup
 
-This repository is one commit deep on purpose. The development history was
-collapsed before it was published, and the tree is the whole of it.
+This repository is published under `N-Friederich/napari-nd2-loader` (renamed
+from `napari-nd2` before release because `napari-nd2` is taken on PyPI).
 
-A repository created fresh under the same name inherits **nothing** from any
-earlier one. Everything in the next section is keyed to the repository, not to
-the account, so every step of it is done again:
+If you rename the existing GitHub repository from `napari-nd2` to
+`napari-nd2-loader`, update your local remote URL; if you create a fresh
+repository under `napari-nd2-loader`, note that environments, Trusted
+Publishers, Codecov, and Zenodo are all keyed to the repository name:
 
-- **Delete or rename the earlier repository first.** GitHub will not create a
-  second one of the same name under the same account, and the PyPI publisher
-  below names owner and repository, so the name has to be the one this plugin
-  is published from.
-- **The two environments**, `pypi` and `testpypi`, are per-repository. A new
-  repository has none, and the upload is rejected without them.
-- **The PyPI and TestPyPI trusted publishers** name the owner and the
-  repository. If either was registered against the earlier repository, edit it
-  or register it again. The workflow filename and the environment names do not
-  change.
-- **Codecov** installs per repository. Install the app on the new one and add
-  `CODECOV_TOKEN` again. Until then the badge reads "unknown" and CI stays
+- **Rename the GitHub repository first** (or create a fresh
+  `N-Friederich/napari-nd2-loader` repository) before pushing, because PyPI
+  Trusted Publishing and the pinned `raw.githubusercontent.com` asset URLs both
+  bind to `N-Friederich/napari-nd2-loader`.
+- **The two environments**, `pypi` and `testpypi`, are per-repository. Creating
+  them upfront lets you attach deployment rules (otherwise GitHub auto-creates
+  an empty environment on first workflow run); the environment names in
+  `release.yml` must match the Trusted Publisher registrations or PyPI rejects
+  the upload.
+- **The PyPI and TestPyPI trusted publishers** must name `napari-nd2-loader` as
+  both project name and repository name, workflow `release.yml`, and
+  environment `pypi` / `testpypi`.
+- **Codecov** installs per repository. Install the app on `napari-nd2-loader`
+  and add `CODECOV_TOKEN`. Until then the badge reads "unknown" and CI stays
   green, which is the designed behaviour, not a failure.
-- **The Zenodo switch** is per repository. The earlier repository's switch,
-  if it was ever on, has no effect here. Turn it on for the new repository, and
-  only immediately before the tag.
+- **The Zenodo switch** is per repository. Turn it on for `napari-nd2-loader`
+  only immediately before pushing the release tag.
 
-### The order for the new repository
+### The order before tagging
 
-1. Push `main` to the empty repository (commands below). Nothing else.
-2. **Wait for the first CI run and see it green on all ten jobs** before
-   anything is tagged. It is the first run this repository has ever done, so
-   nothing about it is known: the workflow files are new to it, the caches are
-   empty and the Codecov secret is not there yet.
-3. **The review round happens now, while the repository is still private.**
-   That is what it is for.
-4. Make it public, then the rest of "The order, for the first release" below.
-   The tag is last, and it comes after the review round, never during it.
+1. Complete local CI replay and review on local `main` before pushing (private
+   repositories without paid Actions minutes cannot run GitHub Actions until
+   public).
+2. Rename the GitHub repository to `N-Friederich/napari-nd2-loader`, point
+   `origin` at `https://github.com/N-Friederich/napari-nd2-loader.git`, and
+   make the repository public.
+3. Push `main` (nothing tagged yet) and **wait for the first CI run to go green
+   on all 14 jobs** (`lint`, `build`, and 12 `test` matrix cells covering napari
+   0.7.0, 0.8.0, 0.9.0, 0.10.0, latest, Python 3.11-3.14, PySide6, macOS,
+   Windows, and Linux Xvfb real-display drop). Fix any red job in a new commit
+   on `main` before tagging.
+4. Configure the GitHub environments and PyPI/TestPyPI Trusted Publishers,
+   rehearse on TestPyPI (verify `build` and `testpypi` both succeed), then run
+   "The order, for the first release" below.
 
-### Pushing to the new empty remote
+### Pointing `origin` at `napari-nd2-loader`
 
 ```bash
-git remote add origin https://github.com/N-Friederich/napari-nd2.git
+# If origin already exists (e.g. pointing at the old name):
+git remote set-url origin https://github.com/N-Friederich/napari-nd2-loader.git
+# Or on a fresh clone with no remote:
+# git remote add origin https://github.com/N-Friederich/napari-nd2-loader.git
 git push -u origin main
 ```
 
@@ -60,12 +70,11 @@ That is the whole of it. No tag, no force, no other branch.
 
 ### 1. Make the repository public
 
-It is private today. Four things depend on this and none can be worked around:
+It is private today. Three things depend on this and none can be worked around:
 
 - **Zenodo cannot archive a private repository.** "Zenodo can only access public
   repositories, so make sure the repository you want to archive is public."
 - napari-hub links to the source repository.
-- PyPI Trusted Publishing verifies the workflow against a repository it can see.
 - The CI badge and the demo GIF in the README return 404 for anonymous readers
   while the repo is private, and that README becomes the PyPI description page
   the moment you upload. A broken image there is worse than no image.
@@ -76,7 +85,7 @@ Prerequisites, both of which are enforced by the form itself: **two-factor
 authentication enabled**, and a **verified primary email**. Without them the
 "Add" button is rendered disabled with no explanation.
 
-`napari-nd2` does not exist on PyPI yet, so this is the *pending publisher*
+`napari-nd2-loader` does not exist on PyPI yet, so this is the *pending publisher*
 path: the account sidebar, not a project page, because there is no project.
 
 Go to <https://pypi.org/manage/account/publishing/> and fill in the GitHub
@@ -84,9 +93,9 @@ Actions form:
 
 | Field | Value |
 |---|---|
-| PyPI Project Name | `napari-nd2` |
+| PyPI Project Name | `napari-nd2-loader` |
 | Owner | `N-Friederich` |
-| Repository name | `napari-nd2` |
+| Repository name | `napari-nd2-loader` |
 | Workflow name | `release.yml` |
 | Environment name | `pypi` |
 
@@ -96,13 +105,14 @@ Two things that catch people:
   `.github/workflows/release.yml`. PyPI rejects anything containing a path.
 - **A pending publisher does not reserve the name.** PyPI says so on the form:
   it "does not create a project or reserve a project's name until it is actually
-  used to publish", and if someone else registers `napari-nd2` first, your
-  pending publisher is invalidated. The name was free on 2026-08-17 (the JSON
-  API returns 404 on both indexes. The HTML project page is behind a bot
-  challenge and answers 200 for *every* name, so do not check it that way).
+  used to publish", and if someone else registers `napari-nd2-loader` first, your
+  pending publisher is invalidated. The name `napari-nd2-loader` was verified
+  free on PyPI and TestPyPI on 2026-11-24 (the JSON API returns 404 on both
+  indexes. The HTML project page is behind a bot challenge and answers 200 for
+  *every* name, so do not check it that way).
 
 On the first successful publish it converts to a normal publisher and moves to
-<https://pypi.org/manage/project/napari-nd2/settings/publishing/>. Nothing
+<https://pypi.org/manage/project/napari-nd2-loader/settings/publishing/>. Nothing
 further to configure.
 
 ### 3. Register the TestPyPI publisher
@@ -124,10 +134,11 @@ needs no token at all. The upload authenticates with a short-lived OIDC token.
 
 ### 5. Decide on ORCIDs
 
-Optional. `CITATION.cff` carries commented-out `orcid:` lines under each author.
-Uncomment and fill in the real identifiers, or leave them out. Do not put zeros
-there: a zeroed ORCID passes every validator and travels into the Zenodo record
-looking real.
+Optional. Four authors already carry active `orcid:` entries in `CITATION.cff`,
+and the remaining author has a commented-out placeholder line. Uncomment and
+fill in the real identifier if available, or leave it commented out. Do not put
+zeros there: a zeroed ORCID passes every validator and travels into the Zenodo
+record looking real.
 
 ### 6. Codecov, for the coverage badge
 
@@ -140,9 +151,9 @@ green and the badge reads "unknown". Nothing breaks. The badge is just empty.
    have it before there is anyone to show it to.
 2. <https://app.codecov.io> → **Log in with GitHub** and authorize.
 3. Install the Codecov GitHub App when prompted, at <https://github.com/apps/codecov>
-   → account `N-Friederich` → **Only select repositories** → `napari-nd2` →
+   → account `N-Friederich` → **Only select repositories** → `napari-nd2-loader` →
    **Install**.
-4. In Codecov, open `napari-nd2` (it lists as not yet configured) → **Configure**,
+4. In Codecov, open `napari-nd2-loader` (it lists as not yet configured) → **Configure**,
    and copy the **repository upload token**. It is also under the repository's
    **Settings → General** in Codecov.
 5. On GitHub: **Settings → Secrets and variables → Actions → New repository
@@ -150,7 +161,7 @@ green and the badge reads "unknown". Nothing breaks. The badge is just empty.
    `secrets.CODECOV_TOKEN`, and a near miss fails silently, because a missing
    secret is an empty string and the step is set not to fail the run.
 6. Re-run CI, or push. One matrix cell uploads: Ubuntu, Python 3.12, current
-   napari, PyQt6. The step prints a result URL, and the badge turns from
+   napari, PySide6. The step prints a result URL, and the badge turns from
    "unknown" into a percentage after the first upload lands on `main`.
 
 ### 7. Zenodo, but not yet
@@ -166,8 +177,7 @@ never be deleted. See "Zenodo" below for the full sequence.
 Each step needs the one before it.
 
 1. **Make the repository public.** Until then `raw.githubusercontent.com`
-   answers 404 for the README's images, Zenodo cannot see the repository, and
-   Trusted Publishing has nothing to verify a workflow against.
+   answers 404 for the README's images and Zenodo cannot see the repository.
 2. **Push `main`.** The README points at its media by repository-relative
    path, so github.com renders the three images for anyone who can see the
    repository, and the release build is what turns them into tag-pinned URLs.
@@ -178,21 +188,23 @@ Each step needs the one before it.
    the Release workflow, which reaches TestPyPI only.
 4. **Turn the Zenodo switch on** for this repository, with the sandbox switch
    off, immediately before the tag.
-5. **Push the tag.** The workflow re-pins the README's URLs from the media
-   commit to the tag before it builds, checks that every one of those tag URLs
-   answers 200 and refuses to publish if one does not, uploads to PyPI, and only
-   then creates the GitHub release that Zenodo archives.
+5. **Push the tag.** The workflow pins the README's relative paths to the tag
+   before it builds, checks that every one of those tag URLs answers 200 and
+   refuses to publish if one does not, uploads to PyPI, and only then creates
+   the GitHub release that Zenodo archives.
 
 What the re-pin does, and nothing else: `python scripts/pin_readme_assets.py
---ref v0.1.0` turns every relative path in the README, six today, the GIF, the
-two screenshots, `docs/SAMPLE_DATA.md`, `CITATION.cff` and `LICENSE`, into an
-absolute `raw.githubusercontent.com` URL at that ref, and re-points any such
-URL already in the file. A reader of the PyPI page then gets the Markdown and
-text files raw. Run twice, it gives the same file as run once, and
-`tests/test_pin_readme_assets.py` pins that. The sdist and the wheel built in
+--ref v0.1.0` turns every relative path in the README into a tag-pinned URL:
+images (`docs/demo.gif`, `docs/screenshot-panel.png`, `docs/screenshot-loaded.png`)
+become absolute `raw.githubusercontent.com` URLs so PyPI renders them inline, and
+document links (`docs/DETAILS.md`, `docs/SAMPLE_DATA.md`, `docs/GUI_SMOKE_TEST.md`,
+`CONTRIBUTING.md`, `CITATION.cff`, and `LICENSE`) become `github.com/.../blob/<ref>/...`
+URLs so clicking them on PyPI opens rendered Markdown rather than raw text. Run twice,
+it gives the same file as run once, and `tests/test_pin_readme_assets.py` pins that.
+The sdist and the wheel built in
 that window carry the tag URLs in their `long_description`, and
 `scripts/check_long_description.py` refuses the build if any relative path is
-left in either, which `twine check` would not notice; the working tree is put
+left in either, which `twine check` would not notice. The working tree is put
 back afterwards and the committed README keeps its relative paths. `--check`
 prints the URLs and writes nothing, which is how to see what a run would do.
 
@@ -215,22 +227,30 @@ Read the diff.
 
 ```bash
 git commit -am "Release 0.1.0"
-git tag -a v0.1.0 -m "napari-nd2 0.1.0"
+git tag -a v0.1.0 -m "napari-nd2-loader 0.1.0"
 git push origin main v0.1.0
 ```
 
-That is the whole release. The tag starts the workflow, which runs in this
-order and stops at the first failure:
+That is the whole release. The tag starts the workflow, which runs `guard`, then
+`ci` and `build` in parallel, then `pypi`, and finally `github-release`, stopping
+at the first failure:
 
 1. **guard**: the tag, `pyproject.toml` and `CITATION.cff` must all say the same
-   version. `Date-released` must be within a day of the tagged commit's date;
-   `CHANGELOG.md` must have a `## [0.1.0]` section. `CITATION.cff` must validate
-   as CFF 1.2.0. Every failure names the file to fix.
-2. **build**: sdist and wheel, `twine check --strict`, `check-manifest`, install
-   the wheel into a clean venv, confirm `napari.yaml` and the `napari.manifest`
-   entry point are in *both* distributions, import both entry paths, `npe2
-   validate`, and `npe2 list` showing the plugin.
-3. **pypi**: Trusted Publishing upload. No token anywhere.
+   version. `date-released` must equal the tagged commit's date.
+   `CHANGELOG.md` must have a dated `## [0.1.0] - YYYY-MM-DD` section.
+   `CITATION.cff` must validate as CFF 1.2.0, and no active line in
+   `pyproject.toml`, `CITATION.cff`, `CHANGELOG.md` or `README.md` may contain
+   placeholders (`XXXXXXX`, zeroed ORCID, `TBD`/`TODO`). Every failure names the
+   file to fix.
+2. **ci** and **build** (in parallel after `guard`):
+   - **ci** (tag push only): runs the full `.github/workflows/ci.yml` workflow via
+     `workflow_call` (with `skip_build: true`) so no tag can publish untested code.
+   - **build**: sdist and wheel, `twine check --strict`, `check-manifest`, install
+     the wheel into a clean venv, confirm `napari.yaml` and the `napari.manifest`
+     entry point are in *both* distributions, import both entry paths, `npe2
+     validate`, and `npe2 list` showing the plugin.
+3. **pypi**: Trusted Publishing upload (gated on both `build` and `ci`). No
+   token anywhere.
 4. **github-release**: only after PyPI succeeded. Creates the release with this
    version's CHANGELOG section as the body and the sdist and wheel attached.
 
@@ -251,8 +271,9 @@ state the concurrency note above calls worse than a slow release.
 
 ```bash
 python -m venv /tmp/verify
-/tmp/verify/bin/pip install napari-nd2
-/tmp/verify/bin/python -c "import napari_nd2; print('ok')"
+/tmp/verify/bin/pip install napari-nd2-loader PyQt6 npe2
+/tmp/verify/bin/python -c "import napari_nd2_loader; print(napari_nd2_loader.__file__)"
+/tmp/verify/bin/npe2 validate napari-nd2-loader
 ```
 
 ### Rehearsing first (recommended, and free)
@@ -280,8 +301,8 @@ python -m venv /tmp/rehearse
 /tmp/rehearse/bin/pip install \
   --index-url https://test.pypi.org/simple/ \
   --extra-index-url https://pypi.org/simple/ \
-  napari-nd2
-/tmp/rehearse/bin/python -c "import napari_nd2; print(napari_nd2.get_reader('/x.nd2'))"
+  napari-nd2-loader
+/tmp/rehearse/bin/python -c "import napari_nd2_loader; print(napari_nd2_loader.get_reader('/x.nd2'))"
 ```
 
 The extra index is needed because TestPyPI does not mirror napari or nd2.
@@ -296,7 +317,7 @@ version you do not intend to release, or accept that `0.1.0` is spent there.
 **PyPI** is immediate. The page is live as soon as the upload finishes.
 PEP 740 attestations are on by default in `gh-action-pypi-publish` and require
 Trusted Publishing, which this uses, so provenance appears automatically at
-`https://pypi.org/integrity/napari-nd2/<version>/<filename>/provenance`.
+`https://pypi.org/integrity/napari-nd2-loader/<version>/<filename>/provenance`.
 
 **The in-app plugin manager: about two hours.** napari's plugin manager reads
 `api.napari.org/api`, which is npe2api. npe2api re-indexes PyPI on a cron of
@@ -308,20 +329,21 @@ classifier.
 times a day (02:20, 08:20, 14:20 and 20:20 UTC). So: two hours to be indexed,
 then up to six more for the next site build. Nothing is wrong if the plugin is
 not there an hour after release, and there is nothing to submit. The listing is
-generated from PyPI metadata, `README.md` and `napari_nd2/napari.yaml`.
+generated from PyPI metadata, `README.md` and `napari_nd2_loader/napari.yaml`.
 
-**Check on the day it appears:** open <https://napari-hub.org/plugins/napari-nd2>
+**Check on the day it appears:** open <https://napari-hub.org/plugins/napari-nd2-loader>
 and confirm the demo GIF renders.
 
-The README points at its images with absolute `raw.githubusercontent.com` URLs
-pinned to the commit that made them, because napari-hub renders the README with
-no repository behind it. `scripts/pin_readme_assets.py` re-points every one of
-them at the release tag immediately before the build, so a release's description
-page keeps showing the images that release shipped with rather than whatever
-`main` points at later, and the release workflow refuses to publish if any of
-those tag URLs does not answer 200. Never point them at a branch to "fix" them.
-After regenerating the media, commit the files first and then pin the README to
-that commit in a second commit; the SHA is not known before the first.
+The committed README points at its images with repository-relative paths so
+GitHub renders them even while the repository is private. Because PyPI and
+napari-hub render the README detached from the repository,
+`scripts/pin_readme_assets.py` rewrites every relative image link to an absolute
+`raw.githubusercontent.com` URL and every relative document link to a
+`github.com/.../blob/...` URL pinned to the release tag immediately before the
+build, so a release's description page keeps showing the images and docs that release
+shipped with rather than whatever `main` points at later. The release workflow
+refuses to publish if any of those tag URLs does not answer 200. Never point
+them at a branch to "fix" them.
 
 Three things that silently delist the plugin, worth knowing before a future
 cleanup touches them:
@@ -372,7 +394,7 @@ token, DOIs under the `10.5072` prefix, and it can be wiped at any time. It has
 the same per-repository GitHub integration.
 
 1. Log in to <https://sandbox.zenodo.org/account/settings/github/> and toggle
-   `N-Friederich/napari-nd2` on. Confirm the webhook appeared under the repo's
+   `N-Friederich/napari-nd2-loader` on. Confirm the webhook appeared under the repo's
    **Settings → Webhooks**.
 2. Actions → **Release** → *Run workflow* on `main`, with **`zenodo_rehearsal`
    ticked**.
@@ -381,8 +403,8 @@ the same per-repository GitHub integration.
    never trigger the real release path. It is a normal release, not a
    pre-release, because Zenodo would archive a pre-release too and marking it
    would only make the rehearsal less like the real thing.
-3. Wait a few minutes, then check the sandbox record: title `napari-nd2`, all
-   four authors, and the abstract from `CITATION.cff`.
+3. Wait a few minutes, then check the sandbox record: title `napari-nd2-loader`, all
+   five authors, and the abstract from `CITATION.cff`.
 4. Clean up:
 
    ```bash
@@ -398,7 +420,7 @@ the same per-repository GitHub integration.
 Immediately before pushing the release tag:
 
 1. Turn the sandbox switch off.
-2. Toggle `N-Friederich/napari-nd2` on at
+2. Toggle `N-Friederich/napari-nd2-loader` on at
    <https://zenodo.org/account/settings/github/>.
 3. Push the tag. The workflow publishes to PyPI, creates the GitHub release, and
    Zenodo archives it within minutes.
@@ -410,7 +432,7 @@ Immediately before pushing the release tag:
 Moved here from a long HTML comment at the top of README.md, because a public
 README should not carry its own release notes.
 
-The eight badges in the README fall into three groups:
+The seven badges in the README fall into three groups:
 
 - **Renders today:** Ruff and pre-commit. Both are static shields.
 - **Renders from the moment the repository is public:** CI and License. Both read
@@ -420,7 +442,7 @@ The eight badges in the README fall into three groups:
   found". Codecov reads "unknown" until the first report lands, which is the CI
   run on the first public push.
 
-None of them renders as an *error* in between, so all eight can be committed
+None of them renders as an *error* in between, so all seven can be committed
 before the repository is public.
 
 **The DOI badge is deliberately absent until Zenodo has archived the first
@@ -472,11 +494,11 @@ The entire runtime dependency closure is already on conda-forge: `nd2`,
 
 ```bash
 conda install -c conda-forge grayskull conda-recipe-manager
-grayskull pypi --use-v1-format napari-nd2
+grayskull pypi --use-v1-format napari-nd2-loader
 ```
 
 staged-recipes wants the **v1 `recipe.yaml`** format now. `Meta.yaml` (v0) is
-deprecated for new recipes. Put the result in `recipes/napari-nd2/recipe.yaml`
+deprecated for new recipes. Put the result in `recipes/napari-nd2-loader/recipe.yaml`
 in a fork of `conda-forge/staged-recipes` and open a PR there.
 
 **Step 2. The announcements.** Drafts live in the maintainer's notes outside
@@ -499,10 +521,10 @@ this one today, it returns `"message": "unavailable"` in dark red. Indexing runs
 about two hours behind PyPI, and this README *is* the PyPI description page from
 the moment of upload, so adding the badge before the listing exists puts a
 broken badge in front of the largest audience the page ever gets. Once
-<https://napari-hub.org/plugins/napari-nd2> resolves, add:
+<https://napari-hub.org/plugins/napari-nd2-loader> resolves, add:
 
 ```markdown
-[![napari hub](https://img.shields.io/endpoint?url=https://api.napari-hub.org/shields/napari-nd2)](https://napari-hub.org/plugins/napari-nd2)
+[![napari hub](https://img.shields.io/endpoint?url=https://api.napari-hub.org/shields/napari-nd2-loader)](https://napari-hub.org/plugins/napari-nd2-loader)
 ```
 
 The download-count badge waits on data rather than on indexing. A month is
@@ -529,6 +551,6 @@ time, delete the tag, and start again from step 2.
 
 **The plugin never appears on the hub.** Check, in this order: that
 `Framework :: napari` is on the *published* PyPI metadata. That `visibility` in
-`napari_nd2/napari.yaml` is `public`. And that
-`npe2 fetch napari-nd2 -m` returns the manifest. That last one is exactly what
+`napari_nd2_loader/napari.yaml` is `public`. And that
+`npe2 fetch napari-nd2-loader -m` returns the manifest. That last one is exactly what
 the indexer reads, and it works on published packages only.

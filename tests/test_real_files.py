@@ -33,7 +33,7 @@ MAX_LOAD_GIB = float(os.environ.get("ND2_MAX_LOAD_GIB", "1.5"))
 #: Where scripts/download_samples.py puts what it fetches. Searched when
 #: ND2_TEST_FILES says nothing, because a sample sitting on disk that no test
 #: looks at is the same as no sample.
-SAMPLE_DIR = Path(__file__).resolve().parent.parent / ".data" / "napari-nd2"
+SAMPLE_DIR = Path(__file__).resolve().parent.parent / ".data" / "napari-nd2-loader"
 
 
 def _discover() -> list[str]:
@@ -67,7 +67,7 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 def widget(qtbot):
-    from napari_nd2._widget import ND2ReaderWidget
+    from napari_nd2_loader._widget import ND2ReaderWidget
 
     made = ND2ReaderWidget(FakeViewer())
     qtbot.addWidget(made)
@@ -118,7 +118,7 @@ def test_browsing_reads_metadata_and_no_pixels(widget, path) -> None:
 @pytest.mark.parametrize("path", FILES, ids=lambda p: Path(p).name[:45])
 def test_loading_matches_nd2(widget, path) -> None:
     """One position, every channel, compared against the file."""
-    from napari_nd2._widget import imagecodecs_available
+    from napari_nd2_loader._widget import imagecodecs_available
 
     with nd2.ND2File(path) as handle:
         sizes = {str(k): int(v) for k, v in handle.sizes.items()}
@@ -131,7 +131,7 @@ def test_loading_matches_nd2(widget, path) -> None:
         # Reading the frames genuinely cannot work here. That the widget says so
         # instead of raising is covered in test_error_handling.py, which does not
         # need a real legacy file.
-        pytest.skip("legacy file and no imagecodecs; install napari-nd2[legacy] to include it")
+        pytest.skip("legacy file and no imagecodecs; install napari-nd2-loader[legacy] to include it")
     if nbytes / 1024**3 > MAX_LOAD_GIB:
         pytest.skip(f"{nbytes / 1024**3:.1f} GiB is over the {MAX_LOAD_GIB} GiB budget")
 
@@ -203,7 +203,7 @@ def test_no_handle_survives_clearing_the_layers(widget, path) -> None:
 # (T=7 Z=3 C=2 Y=520 X=696) when it is present.
 #
 #   python scripts/download_samples.py
-#   ND2_TEST_FILES=.data/napari-nd2 pytest tests/test_real_files.py
+#   ND2_TEST_FILES=.data/napari-nd2-loader pytest tests/test_real_files.py
 #
 # They skip cleanly when it is absent, like the rest of this module.
 # --------------------------------------------------------------------------
@@ -236,7 +236,7 @@ def test_a_time_axis_never_receives_a_spatial_unit(widget, time_file) -> None:
     """A time axis is not a spatial axis, on a real timelapse rather than a stand-in."""
     from napari.components import ViewerModel
 
-    from napari_nd2 import _settings
+    from napari_nd2_loader import _settings
 
     widget.set_path(time_file)
     widget.viewer = ViewerModel()
@@ -357,7 +357,7 @@ def test_the_isotropic_path_end_to_end_on_a_real_anisotropic_stack(widget, time_
     after = round(before * zoom[z_index])
     assert after == round(1 + (before - 1) * ratio), (before, after, ratio)
 
-    from napari_nd2._utils import centre_to_centre_factors
+    from napari_nd2_loader._utils import centre_to_centre_factors
 
     out_shape = tuple(round(s * z) for s, z in zip(shape, zoom, strict=True))
     achieved = voxel.z / centre_to_centre_factors(shape, out_shape)[z_index]

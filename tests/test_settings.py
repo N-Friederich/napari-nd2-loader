@@ -7,7 +7,7 @@ import weakref
 
 import pytest
 
-from napari_nd2 import _settings
+from napari_nd2_loader import _settings
 
 
 @pytest.fixture(autouse=True)
@@ -98,14 +98,14 @@ def test_module_level_helpers_address_the_default() -> None:
 
 
 def test_two_widgets_on_two_viewers_keep_separate_toggles(qtbot, monkeypatch) -> None:
-    """The user-visible half: ticking the box in one window leaves the other alone.
+    """The user-visible half: per-viewer session defaults and per-file radios stay isolated.
 
-    A process-global toggle brings a widget up ticked because another viewer's
-    box was ticked earlier in the same session.
+    ``set_use_physical_scale(..., viewer)`` seeds new panels/rows for that viewer
+    only, and toggling a file's radio in one window leaves the other window alone.
     """
     import numpy as np
 
-    import napari_nd2._widget as widget_module
+    import napari_nd2_loader._widget as widget_module
 
     from ._fakes import FakeViewer, make_nd2_class, patch_nd2_file
 
@@ -113,10 +113,9 @@ def test_two_widgets_on_two_viewers_keep_separate_toggles(qtbot, monkeypatch) ->
     patch_nd2_file(monkeypatch, widget_module, make_nd2_class(data, ("Z", "Y", "X"), channel_names=()))
 
     first_viewer, second_viewer = FakeViewer(), FakeViewer()
+    _settings.set_use_physical_scale(True, first_viewer)
     first = widget_module.ND2ReaderWidget(first_viewer)
     qtbot.addWidget(first)
-
-    first._units_physical_radio.setChecked(True)
 
     second = widget_module.ND2ReaderWidget(second_viewer)
     qtbot.addWidget(second)
@@ -134,17 +133,26 @@ def test_two_widgets_on_two_viewers_keep_separate_toggles(qtbot, monkeypatch) ->
     assert tuple(first_viewer.layers[0].scale) == (2.0, 0.5, 0.5)
     assert tuple(second_viewer.layers[0].scale) == (1.0, 1.0, 1.0)
 
+    # Toggling the per-file radio on one dock leaves the other dock and both session defaults untouched.
+    second._units_physical_radio.setChecked(True)
+    first._units_pixels_radio.setChecked(True)
+    assert first._units_pixels_radio.isChecked() is True
+    assert second._units_physical_radio.isChecked() is True
+    assert _settings.use_physical_scale(first_viewer) is True
+    assert _settings.use_physical_scale(second_viewer) is False
+
 
 def test_reopening_a_widget_on_the_same_viewer_keeps_its_setting(qtbot) -> None:
-    """Settings follow the viewer, so closing and reopening the dock is not a reset."""
-    import napari_nd2._widget as widget_module
+    """Session default follows the viewer, so closing and reopening the dock is not a reset."""
+    import napari_nd2_loader._widget as widget_module
 
     from ._fakes import FakeViewer
 
     viewer = FakeViewer()
+    _settings.set_use_physical_scale(True, viewer)
     first = widget_module.ND2ReaderWidget(viewer)
     qtbot.addWidget(first)
-    first._units_physical_radio.setChecked(True)
+    assert first._units_physical_radio.isChecked() is True
     first.close()
 
     second = widget_module.ND2ReaderWidget(viewer)

@@ -15,8 +15,8 @@ import pytest
 from napari.layers import Image
 from napari.components import ViewerModel
 
-from napari_nd2 import _files
-from napari_nd2._files import (
+from napari_nd2_loader import _files
+from napari_nd2_loader._files import (
     Recipe,
     FileEntry,
     Selection,
@@ -29,7 +29,7 @@ from napari_nd2._files import (
     insertion_index,
     normalise_resample,
 )
-from napari_nd2._registry import METADATA_KEY, LayerRecord, registry, new_load_id
+from napari_nd2_loader._registry import METADATA_KEY, LayerRecord, registry, new_load_id
 
 
 @pytest.fixture(autouse=True)

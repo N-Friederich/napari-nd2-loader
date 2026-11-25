@@ -12,12 +12,14 @@ a Qt binding.
 from __future__ import annotations
 
 import os
+import enum
 import math
 import logging
 import importlib.util
 from typing import Any, NamedTuple
 from pathlib import Path
 from collections import Counter
+from collections.abc import Mapping, Sequence
 
 import nd2
 import numpy as np
@@ -25,7 +27,7 @@ import numpy as np
 from ._utils import estimate_nbytes, available_ram_bytes
 
 #: Named for the package, so a user can silence or raise it like any other.
-logger = logging.getLogger("napari_nd2")
+logger = logging.getLogger("napari_nd2_loader")
 
 
 def _suppressed(what: str, exc: BaseException, *, expected: bool = False) -> None:
@@ -43,7 +45,7 @@ def _suppressed(what: str, exc: BaseException, *, expected: bool = False) -> Non
     """
     logger.log(
         logging.DEBUG if expected else logging.WARNING,
-        "napari-nd2 could not %s: %s: %s",
+        "napari-nd2-loader could not %s: %s: %s",
         what,
         type(exc).__name__,
         exc,
@@ -196,7 +198,7 @@ _ANNOTATION_KINDS = frozenset({"labels", "points", "shapes", "vectors", "tracks"
 #: instruction is this extra rather than the bare package nd2 names.
 _LEGACY_HINT = (
     "this is a legacy (JPEG2000-era) ND2 file, which needs a JPEG2000 decoder. "
-    'Install it with: pip install "napari-nd2[legacy]"'
+    'Install it with: pip install "napari-nd2-loader[legacy]", or ask whoever installed napari for you.'
 )
 
 
@@ -280,26 +282,580 @@ def _safe_channel_names(metadata, c_count: int) -> list[str]:
     return names[:c_count]
 
 
-def _safe_position_names(metadata, p_count: int) -> list[str]:
-    names: list[str] = []
-    try:
-        meta = metadata
-        positions = getattr(meta, "fields_of_view", None)
-        if positions is None:
-            positions = getattr(meta, "positions", None)
-        if positions:
-            for i, pos in enumerate(positions):
-                name = getattr(pos, "name", None)
-                if not name:
-                    name = getattr(pos, "label", None)
-                names.append(str(name) if name else f"pos{i}")
-    except Exception as exc:
-        _suppressed("read the names the file records", exc, expected=True)
-        names = []
+def _safe_channel_spectra(metadata, c_count: int) -> tuple[list[float | None], list[tuple[int, int, int] | None]]:
+    """Each channel's emission wavelength in nm and its NIS-Elements display colour.
 
-    if len(names) < p_count:
-        names.extend([f"pos{i}" for i in range(len(names), p_count)])
-    return names[:p_count]
+    Read once with the file open, beside the names, so the colour rule works from
+    facts and never reopens a file. nd2 hands over ``emissionLambdaNm`` as a float
+    for a real probe and as None or a sentinel (1.0 for a channel acquired with no
+    probe) otherwise; the sentinel is kept as read and judged by
+    ``usable_emission``. The colour is what NIS-Elements displayed at the
+    microscope, kept for its white-means-transmitted-light signal and as a
+    tie-breaker, never as the colour itself.
+
+    Padded and truncated to the channel count exactly as the names are, so the
+    three lists always line up by index.
+    """
+    emission: list[float | None] = []
+    colors: list[tuple[int, int, int] | None] = []
+    try:
+        for entry in getattr(metadata, "channels", None) or []:
+            meta = getattr(entry, "channel", None)
+            nm = getattr(meta, "emissionLambdaNm", None)
+            emission.append(float(nm) if isinstance(nm, (int, float)) and not isinstance(nm, bool) else None)
+            color = getattr(meta, "color", None)
+            try:
+                colors.append((int(color.r), int(color.g), int(color.b)))
+            except (AttributeError, TypeError, ValueError):
+                colors.append(None)
+    except Exception as exc:
+        _suppressed("read the wavelengths and colours the file records", exc, expected=True)
+        emission, colors = [], []
+    emission.extend([None] * (c_count - len(emission)))
+    colors.extend([None] * (c_count - len(colors)))
+    return emission[:c_count], colors[:c_count]
+
+
+def format_position_label(index: int, name: str | None) -> str:
+    """Format a position with its 0-based index first and acquisition name when recorded."""
+    cleaned = " ".join(str(name or "").split())
+    if not cleaned or cleaned == f"pos{index}":
+        return f"pos{index}"
+    return f"pos{index} \u00b7 {cleaned}"
+
+
+def raw_position_name(index: int, label: str | None) -> str:
+    """Extract the acquisition name from a formatted position label, or '' when unnamed."""
+    text = " ".join(str(label or "").split())
+    prefix = f"pos{index}"
+    if not text or text == prefix:
+        return ""
+    sep = f"{prefix} \u00b7 "
+    if text.startswith(sep):
+        return text[len(sep) :].strip()
+    return text
+
+
+def _safe_position_names(metadata, p_count: int, experiment=None) -> list[str]:
+    """Read position names from the XYPosLoop experiment loop, falling back to metadata."""
+    raw: list[str | None] = []
+    try:
+        for loop in experiment or ():
+            loop_type = getattr(loop, "type", None)
+            if loop_type != "XYPosLoop" and type(loop).__name__ != "XYPosLoop":
+                continue
+            params = getattr(loop, "parameters", None)
+            points = getattr(params, "points", None)
+            if points:
+                raw = [getattr(point, "name", None) for point in points]
+                break
+    except Exception as exc:
+        _suppressed("read the position names from the file's experiment loops", exc, expected=True)
+        raw = []
+
+    if not raw:
+        try:
+            positions = getattr(metadata, "fields_of_view", None)
+            if positions is None:
+                positions = getattr(metadata, "positions", None)
+            if positions:
+                for pos in positions:
+                    name = getattr(pos, "name", None)
+                    if not name:
+                        name = getattr(pos, "label", None)
+                    raw.append(name)
+        except Exception as exc:
+            _suppressed("read the position names the file records", exc, expected=True)
+            raw = []
+
+    return [format_position_label(i, raw[i] if i < len(raw) else None) for i in range(p_count)]
+
+
+def _optional_float(value: Any) -> float | None:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        return None
+    result = float(value)
+    return result if math.isfinite(result) else None
+
+
+def _optional_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value)
+    return text if text.strip() else None
+
+
+def _safe_experiment(handle):
+    """Return ``handle.experiment`` or None if reading experiment loops raises."""
+    try:
+        return getattr(handle, "experiment", None)
+    except Exception as exc:
+        _suppressed("read the file's experiment loop metadata", exc, expected=True)
+        return None
+
+
+def _safe_modality_flags(raw_mod: Any) -> list[str]:
+    if raw_mod is None:
+        return []
+    if isinstance(raw_mod, str):
+        return [raw_mod] if raw_mod.strip() else []
+    if isinstance(raw_mod, enum.Enum):
+        val = raw_mod.value
+        return [str(val)] if val is not None and str(val).strip() else []
+    try:
+        items = list(raw_mod)
+    except TypeError:
+        text = str(raw_mod)
+        return [text] if text.strip() else []
+    out: list[str] = []
+    for flag in items:
+        if flag is None:
+            continue
+        val = flag.value if isinstance(flag, enum.Enum) else flag
+        if val is not None:
+            text = str(val)
+            if text.strip():
+                out.append(text)
+    return out
+
+
+def _empty_channel_acquisition() -> dict[str, Any]:
+    return {
+        "excitation_wavelength_nm": None,
+        "emission_wavelength_nm": None,
+        "objective_name": None,
+        "objective_magnification": None,
+        "magnification_source": None,
+        "numerical_aperture": None,
+        "immersion_refractive_index": None,
+        "zoom_magnification": None,
+        "modality": [],
+    }
+
+
+def _raw_objective_magnification(handle) -> tuple[float | None, bool]:
+    """Read raw top-level ``dObjectiveMag`` from ``handle.unstructured_metadata()``.
+
+    Returns ``(raw_mag, raw_meta_found)``. Modern ``nd2`` reads top-level
+    ``dObjectiveMag`` from ``ImageMetadataSeqLV|0['SLxPictureMetadata']`` (or
+    ``ImageMetadataSeq|0``); when it is ``<= 0`` (typically ``-1.0``) or absent,
+    ``nd2`` falls back to parsing the magnification from ``text_info['optics']``.
+    """
+    if handle is None:
+        return None, False
+    getter = getattr(handle, "unstructured_metadata", None)
+    if not callable(getter):
+        return None, False
+    try:
+        version = getattr(handle, "version", None)
+        include = None
+        if isinstance(version, tuple) and len(version) >= 1:
+            include = {"ImageMetadataSeqLV|0"} if version >= (3, 0) else {"ImageMetadataSeq|0"}
+        try:
+            raw = getter(strip_prefix=False, include=include) if include is not None else getter(strip_prefix=False)
+        except TypeError:
+            try:
+                raw = getter(strip_prefix=False)
+            except TypeError:
+                raw = getter()
+    except Exception as exc:
+        _suppressed("read raw unstructured metadata for magnification source", exc, expected=True)
+        return None, False
+    if not isinstance(raw, Mapping):
+        return None, False
+
+    pic_meta: Mapping[str, Any] | None = None
+    seq_lv = raw.get("ImageMetadataSeqLV|0")
+    if isinstance(seq_lv, Mapping):
+        slx = seq_lv.get("SLxPictureMetadata")
+        pic_meta = slx if isinstance(slx, Mapping) else seq_lv
+    if pic_meta is None:
+        seq = raw.get("ImageMetadataSeq|0")
+        if isinstance(seq, Mapping):
+            pic_meta = seq
+    if pic_meta is None and ("dObjectiveMag" in raw or "ObjectiveMag" in raw):
+        pic_meta = raw
+    if pic_meta is None:
+        return None, False
+    if "dObjectiveMag" in pic_meta:
+        return _optional_float(pic_meta.get("dObjectiveMag")), True
+    if "ObjectiveMag" in pic_meta:
+        return _optional_float(pic_meta.get("ObjectiveMag")), True
+    return None, True
+
+
+def _safe_channel_acquisition(metadata, c_count: int, *, handle=None) -> list[dict[str, Any]]:
+    """Per-channel acquisition facts from ``metadata.channels``, with magnification provenance."""
+    records: list[dict[str, Any]] = []
+    is_legacy = bool(getattr(handle, "is_legacy", False)) if handle is not None else False
+    raw_mag, raw_meta_found = (None, False) if is_legacy else _raw_objective_magnification(handle)
+    try:
+        raw_channels = getattr(metadata, "channels", None) or []
+    except Exception as exc:
+        _suppressed("read the per-channel acquisition list", exc, expected=True)
+        raw_channels = []
+    for entry in raw_channels:
+        try:
+            ch = getattr(entry, "channel", None)
+            mic = getattr(entry, "microscope", None)
+            try:
+                modality = _safe_modality_flags(getattr(mic, "modalityFlags", None))
+            except Exception as exc:
+                _suppressed("read channel modality flags", exc, expected=True)
+                modality = []
+            mag = _optional_float(getattr(mic, "objectiveMagnification", None))
+            if mag is None:
+                mag_source: str | None = None
+            elif is_legacy:
+                mag_source = "file"
+            elif raw_mag is not None:
+                mag_source = "file" if raw_mag > 0.0 else "objective name"
+            elif raw_meta_found:
+                mag_source = "objective name"
+            else:
+                mag_source = None
+            records.append(
+                {
+                    "excitation_wavelength_nm": _optional_float(getattr(ch, "excitationLambdaNm", None)),
+                    "emission_wavelength_nm": _optional_float(getattr(ch, "emissionLambdaNm", None)),
+                    "objective_name": _optional_str(getattr(mic, "objectiveName", None)),
+                    "objective_magnification": mag,
+                    "magnification_source": mag_source,
+                    "numerical_aperture": _optional_float(getattr(mic, "objectiveNumericalAperture", None)),
+                    "immersion_refractive_index": _optional_float(getattr(mic, "immersionRefractiveIndex", None)),
+                    "zoom_magnification": _optional_float(getattr(mic, "zoomMagnification", None)),
+                    "modality": modality,
+                }
+            )
+        except Exception as exc:
+            _suppressed("read a channel's acquisition facts", exc, expected=True)
+            records.append(_empty_channel_acquisition())
+    while len(records) < c_count:
+        records.append(_empty_channel_acquisition())
+    return records[:c_count]
+
+
+def _safe_text_info(handle) -> dict[str, str]:
+    """Per-file Nikon text info (description, date, capturing) verbatim as recorded."""
+    out: dict[str, str] = {}
+    try:
+        raw = getattr(handle, "text_info", None)
+        if isinstance(raw, Mapping):
+            for key in ("description", "date", "capturing"):
+                value = raw.get(key)
+                if isinstance(value, str) and value.strip():
+                    out[key] = value
+    except Exception as exc:
+        _suppressed("read the file's Nikon text info", exc, expected=True)
+    return out
+
+
+def layer_acquisition_metadata(
+    channel_acquisition,
+    channel_index: int,
+    text_info: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build a fresh per-layer acquisition metadata dict recording magnification provenance."""
+    base = (
+        dict(channel_acquisition[channel_index])
+        if channel_acquisition and 0 <= channel_index < len(channel_acquisition)
+        else _empty_channel_acquisition()
+    )
+    return {
+        "excitation_wavelength_nm": base.get("excitation_wavelength_nm"),
+        "emission_wavelength_nm": base.get("emission_wavelength_nm"),
+        "objective_name": base.get("objective_name"),
+        "objective_magnification": base.get("objective_magnification"),
+        "magnification_source": base.get("magnification_source"),
+        "numerical_aperture": base.get("numerical_aperture"),
+        "immersion_refractive_index": base.get("immersion_refractive_index"),
+        "zoom_magnification": base.get("zoom_magnification"),
+        "modality": list(base.get("modality") or []),
+        "text_info": dict(text_info or {}),
+    }
+
+
+def dtype_contrast_range(
+    dtype,
+    contrast_limits: tuple[float, float] | None = None,
+) -> tuple[float, float] | None:
+    """Full contrast-slider range for ``dtype``, always wide enough to contain ``contrast_limits``.
+
+    Integer and boolean dtypes span their exact numeric range (e.g. ``(0, 65535)``
+    for ``uint16``, ``(0, 255)`` for ``uint8``). Floating-point dtypes use a finite
+    range around ``[0, 1]`` and ``contrast_limits`` so Qt sliders never overflow.
+    """
+    try:
+        dt = np.dtype(dtype)
+    except TypeError:
+        return None
+    cl_lo: float | None = None
+    cl_hi: float | None = None
+    if contrast_limits is not None and len(contrast_limits) == 2:
+        try:
+            a, b = float(contrast_limits[0]), float(contrast_limits[1])
+            if math.isfinite(a) and math.isfinite(b) and a < b:
+                cl_lo, cl_hi = a, b
+        except (TypeError, ValueError):
+            pass
+
+    if np.issubdtype(dt, np.bool_):
+        lo, hi = 0.0, 1.0
+    elif np.issubdtype(dt, np.integer):
+        info = np.iinfo(dt)
+        lo, hi = float(info.min), float(info.max)
+    elif np.issubdtype(dt, np.floating):
+        if cl_lo is not None and cl_hi is not None:
+            span = max(cl_hi - cl_lo, 1.0)
+            lo = min(0.0, cl_lo - 2.0 * span)
+            hi = max(1.0, cl_hi + 2.0 * span)
+        else:
+            lo, hi = 0.0, 1.0
+    else:
+        return None
+
+    if cl_lo is not None and cl_hi is not None:
+        lo = min(lo, cl_lo)
+        hi = max(hi, cl_hi)
+    return (lo, hi) if math.isfinite(lo) and math.isfinite(hi) and lo < hi else None
+
+
+def apply_contrast_limits_range(layer) -> None:
+    """Widen a scalar layer's contrast slider range to its full dtype range without reading pixels."""
+    if getattr(layer, "rgb", False) or not hasattr(layer, "contrast_limits_range"):
+        return
+    data = getattr(layer, "data", None)
+    dtype = getattr(data, "dtype", None)
+    if dtype is None:
+        return
+    current = getattr(layer, "contrast_limits", None)
+    cl_pair = None
+    if current is not None:
+        try:
+            vals = tuple(float(v) for v in current)
+            if len(vals) == 2 and all(math.isfinite(v) for v in vals) and vals[0] < vals[1]:
+                cl_pair = vals
+        except (TypeError, ValueError):
+            cl_pair = None
+    full_range = dtype_contrast_range(dtype, cl_pair)
+    if full_range is None:
+        return
+    try:
+        layer.contrast_limits_range = full_range
+        if cl_pair is not None:
+            now = getattr(layer, "contrast_limits", None)
+            if now is None or tuple(float(v) for v in now) != cl_pair:
+                layer.contrast_limits = cl_pair
+    except Exception as exc:
+        _suppressed(f"widen contrast slider range for '{getattr(layer, 'name', '?')}'", exc, expected=True)
+
+
+def _sampled_t_indices(n_t: int) -> list[int]:
+    """First, middle, and last timepoint indices, deduplicated in ascending order."""
+    if n_t <= 0:
+        return []
+    return sorted({0, n_t // 2, n_t - 1})
+
+
+def _percentiles_from_samples(samples: list[np.ndarray]) -> tuple[float, float] | None:
+    """1st and 99.5th percentile across sampled planes, falling back cleanly if degenerate."""
+    parts = [np.asarray(sample).ravel() for sample in samples if getattr(sample, "size", 0)]
+    if not parts:
+        return None
+    flat = np.concatenate(parts)
+    if np.issubdtype(flat.dtype, np.floating):
+        flat = flat[np.isfinite(flat)]
+    if flat.size == 0:
+        return None
+    lo, hi = (float(v) for v in np.percentile(flat, [1.0, 99.5]))
+    if math.isfinite(lo) and math.isfinite(hi) and lo < hi:
+        return (lo, hi)
+    smin, smax = float(flat.min()), float(flat.max())
+    if math.isfinite(smin) and math.isfinite(smax) and smin < smax:
+        return (smin, smax)
+    return None
+
+
+def _compute_sampled_plane(sub):
+    """Materialise one small pre-insertion contrast sample synchronously."""
+    if hasattr(sub, "compute"):
+        return np.asarray(sub.compute(scheduler="synchronous"))
+    return np.asarray(sub)
+
+
+def _sample_layer_planes(data, array_axes) -> list[np.ndarray]:
+    """Extract subsampled (T in {0, mid, last}, mid Z, ::4, ::4) planes from one per-layer array."""
+    shape = getattr(data, "shape", None)
+    axes = list(array_axes or ())
+    if not shape or len(shape) != len(axes) or any(int(s) <= 0 for s in shape):
+        return []
+    t_indices = _sampled_t_indices(int(shape[axes.index("T")])) if "T" in axes else [None]
+    samples: list[np.ndarray] = []
+    for t_idx in t_indices:
+        selector = []
+        for dim_i, ax in enumerate(axes):
+            if ax == "T":
+                selector.append(t_idx)
+            elif ax in {"Y", "X"}:
+                selector.append(slice(None, None, 4))
+            else:
+                selector.append(int(shape[dim_i]) // 2)
+        samples.append(_compute_sampled_plane(data[tuple(selector)]))
+    return samples
+
+
+def sampled_contrast_limits(data, array_axes, *, rgb: bool = False) -> tuple[float, float] | None:
+    """Contrast limits (1st, 99.5th percentile) from sampled frames of one layer array.
+
+    Samples first, middle and last T, middle Z (and middle of any other
+    non-spatial axis), and every 4th row and column. RGB layers return None so
+    true colours are never stretched.
+    """
+    if rgb:
+        return None
+    try:
+        return _percentiles_from_samples(_sample_layer_planes(data, array_axes))
+    except SourceChangedError:
+        raise
+    except Exception as exc:
+        _suppressed("estimate contrast limits from sampled frames", exc, expected=True)
+        return None
+
+
+def sampled_channel_contrast_limits(
+    arrays_by_channel: Mapping[int, Sequence[Any]],
+    array_axes,
+    *,
+    rgb: bool = False,
+) -> dict[int, tuple[float, float] | None]:
+    """Pool sampled planes across all positions being loaded for each channel."""
+    wanted = [int(c) for c in arrays_by_channel]
+    if not wanted:
+        return {}
+    if rgb:
+        return dict.fromkeys(wanted)
+    out: dict[int, tuple[float, float] | None] = {}
+    for ch_idx, arrays in arrays_by_channel.items():
+        c = int(ch_idx)
+        try:
+            pooled: list[np.ndarray] = []
+            for arr in arrays:
+                pooled.extend(_sample_layer_planes(arr, array_axes))
+            out[c] = _percentiles_from_samples(pooled)
+        except SourceChangedError:
+            raise
+        except Exception as exc:
+            _suppressed("estimate pooled contrast limits across positions", exc, expected=True)
+            out[c] = None
+    return out
+
+
+def _sample_position_channel_planes(
+    pos_data,
+    pos_axes,
+    channels: Sequence[int],
+) -> dict[int, list[np.ndarray]]:
+    """Sample one position's frames once per (T, mid Z) and split per channel."""
+    wanted = [int(c) for c in channels]
+    if not wanted:
+        return {}
+    axes = list(pos_axes or ())
+    shape = getattr(pos_data, "shape", None)
+    if not shape or len(shape) != len(axes) or any(int(s) <= 0 for s in shape):
+        return {c: [] for c in wanted}
+    if "C" not in axes:
+        planes = _sample_layer_planes(pos_data, axes)
+        return {c: list(planes) for c in wanted}
+
+    c_size = int(shape[axes.index("C")])
+    per_channel: dict[int, list[np.ndarray]] = {c: [] for c in wanted if 0 <= c < c_size}
+    if not per_channel:
+        return {c: [] for c in wanted}
+    t_indices = _sampled_t_indices(int(shape[axes.index("T")])) if "T" in axes else [None]
+    kept_axes = [ax for ax in axes if ax in {"C", "Y", "X"}]
+    c_pos = kept_axes.index("C")
+    for t_idx in t_indices:
+        selector = []
+        for dim_i, ax in enumerate(axes):
+            if ax == "T":
+                selector.append(t_idx)
+            elif ax == "C":
+                selector.append(slice(None))
+            elif ax in {"Y", "X"}:
+                selector.append(slice(None, None, 4))
+            else:
+                selector.append(int(shape[dim_i]) // 2)
+        frame = _compute_sampled_plane(pos_data[tuple(selector)])
+        for c in per_channel:
+            per_channel[c].append(np.take(frame, c, axis=c_pos))
+    return {c: per_channel.get(c, []) for c in wanted}
+
+
+def sampled_position_contrast_limits(
+    pos_data,
+    pos_axes,
+    channels,
+    *,
+    rgb: bool = False,
+) -> dict[int, tuple[float, float] | None]:
+    """Compute sampled contrast limits for ``channels`` sharing each disk read per frame.
+
+    ND2 chunks every channel of one frame together. Sampling ``pos_data`` once
+    per (T, middle Z) frame with every 4th row and column keeps lazy plane reads
+    bounded by the sampled frames rather than multiplying by the channel count.
+    """
+    wanted = [int(c) for c in channels]
+    if not wanted:
+        return {}
+    if rgb:
+        return dict.fromkeys(wanted)
+    try:
+        planes = _sample_position_channel_planes(pos_data, pos_axes, wanted)
+        return {c: _percentiles_from_samples(planes.get(c, [])) for c in wanted}
+    except SourceChangedError:
+        raise
+    except Exception as exc:
+        _suppressed("estimate shared contrast limits from sampled frames", exc, expected=True)
+        return dict.fromkeys(wanted)
+
+
+def sampled_positions_contrast_limits(
+    data_src,
+    axes_src: Sequence[str],
+    pos_channels: Mapping[int, Sequence[int]],
+    *,
+    rgb: bool = False,
+) -> dict[int, tuple[float, float] | None]:
+    """Pool sampled frames across multiple positions per channel, reading each frame once."""
+    all_channels = sorted({int(c) for chs in pos_channels.values() for c in chs})
+    if not all_channels:
+        return {}
+    if rgb:
+        return dict.fromkeys(all_channels)
+    axes = list(axes_src)
+    p_in_src = "P" in axes
+    p_axis = axes.index("P") if p_in_src else -1
+    pos_axes = [ax for ax in axes if ax != "P"]
+    pooled: dict[int, list[np.ndarray]] = {c: [] for c in all_channels}
+    try:
+        for pos_idx, ch_list in pos_channels.items():
+            if not ch_list:
+                continue
+            if p_in_src:
+                if pos_idx < 0 or pos_idx >= data_src.shape[p_axis]:
+                    continue
+                pos_data = data_src[(slice(None),) * p_axis + (pos_idx,)]
+            else:
+                pos_data = data_src
+            planes = _sample_position_channel_planes(pos_data, pos_axes, ch_list)
+            for c, samples in planes.items():
+                pooled.setdefault(c, []).extend(samples)
+        return {c: _percentiles_from_samples(pooled.get(c, [])) for c in all_channels}
+    except SourceChangedError:
+        raise
+    except Exception as exc:
+        _suppressed("estimate pooled multi-position contrast limits", exc, expected=True)
+        return dict.fromkeys(all_channels)
 
 
 def _dtype_from_attributes(attributes) -> np.dtype:
@@ -379,6 +935,259 @@ def _blank_channel_indices_from_names(channel_names: list[str]) -> set[int]:
     return found
 
 
+# --- how a layer is shown: blending and colour -------------------------------
+#
+# One rule for the three doors (the reader, Load and Update), so a channel looks
+# the same however it arrived and Update adds a channel back in its own colour.
+
+#: Blending of the bottom-most layer of a composite. It paints over whatever is
+#: below it, so two positions or two files at one origin never sum.
+BASE_BLENDING = "translucent_no_depth"
+#: Blending of every other layer of a composite: it adds onto its base.
+STACK_BLENDING = "additive"
+
+#: The hues this plugin colours channels with, as napari colormap names, and
+#: where each sits on the colour wheel. Gray is the seventh answer and has no
+#: angle. Red is deliberately absent: magenta stands in for it, so a red probe
+#: beside a green one stays separable for the one man in twelve who cannot tell
+#: red from green.
+_HUE_ANGLES = {"yellow": 60, "green": 120, "cyan": 180, "blue": 240, "magenta": 300}
+
+#: Where a channel goes when its natural hue is already taken, in order. A
+#: far-red channel (above 640 nm) is not in here: it has no colour of its own
+#: and picks by distance instead, see ``_far_red_pick``.
+_MOVE_LISTS = {
+    "blue": ("cyan", "magenta", "yellow"),
+    "green": ("yellow", "cyan", "magenta"),
+    "magenta": ("yellow", "cyan"),
+    "cyan": ("blue", "yellow", "magenta"),
+}
+
+#: Hues for channels that record no usable wavelength, in the order they are
+#: handed out. For a file where no channel has one this is the whole rule.
+_FALLBACK_HUES = ("green", "magenta", "blue", "cyan", "yellow")
+
+#: Whole tokens of a channel name that say transmitted light. Whole tokens and
+#: never substrings: BFP, tdTomato, Phalloidin, pHluorin and Transferrin all
+#: contain one of these and are fluorescent probes.
+_TRANSMITTED_TOKENS = frozenset({"dic", "bf", "brightfield", "tl", "td", "ph", "phase", "trans", "transmitted"})
+_TOKEN_SEPARATORS = str.maketrans(dict.fromkeys(" _-/()[]", " "))
+
+
+def usable_emission(nm: float | None) -> float | None:
+    """The wavelength as a number, or None for a sentinel or nothing at all.
+
+    NIS-Elements writes 1.0 for a channel configured with no probe, and a real
+    emission sits between 300 and 1000 nm, so anything outside that is read as
+    "the file says nothing" rather than as an ultraviolet or infrared probe.
+    """
+    if isinstance(nm, bool) or not isinstance(nm, (int, float)):
+        return None
+    return float(nm) if 300.0 <= float(nm) <= 1000.0 else None
+
+
+def natural_hue(nm: float) -> str:
+    """The hue a probe of this emission wavelength has to a person.
+
+    Bins: DAPI, Hoechst, BFP blue; CFP, Cerulean and mTurquoise cyan; GFP,
+    FITC, YFP green; everything from Cy3 to Texas Red magenta, the standing
+    stand-in for red; and far red, Cy5 and beyond, magenta too because it has
+    no colour of its own, which is why it is the first to move.
+
+    The blue/cyan bound is 470 nm so CFP (475 nm) and mTurquoise (474 nm) sit
+    in cyan while Alexa 405 (421 nm), BFP (448 nm), DAPI and Hoechst (461 nm)
+    sit in blue.
+    """
+    if nm <= 470:
+        return "blue"
+    if nm <= 500:
+        return "cyan"
+    if nm <= 545:
+        return "green"
+    return "magenta"
+
+
+def _hue_distance(a: int, b: int) -> int:
+    """Angular distance on the colour wheel, 0 to 180."""
+    diff = abs(a - b) % 360
+    return min(diff, 360 - diff)
+
+
+def _far_red_pick(used: set[str]) -> str:
+    """Pick a contrasting hue for a far-red channel whose magenta is taken.
+
+    Among the free hues of cyan and yellow, the one farthest from every hue in
+    use (largest minimum distance), then the one farthest in total, then cyan
+    before yellow. Gray when neither is free.
+    """
+    free = [hue for hue in ("cyan", "yellow") if hue not in used]
+    if not free:
+        return "gray"
+    taken = [_HUE_ANGLES[hue] for hue in used if hue in _HUE_ANGLES]
+
+    def score(hue: str) -> tuple[int, int, int]:
+        distances = [_hue_distance(_HUE_ANGLES[hue], angle) for angle in taken]
+        return (min(distances) if distances else 360, sum(distances), -("cyan", "yellow").index(hue))
+
+    return max(free, key=score)
+
+
+def _nis_hue_angle(color: tuple[int, int, int] | None) -> float:
+    """The hue angle of an NIS colour, 0 to 360, or 360 for none or a gray."""
+    if not color:
+        return 360.0
+    r, g, b = (float(value) / 255.0 for value in color)
+    high, low = max(r, g, b), min(r, g, b)
+    if high == low:
+        return 360.0
+    if high == r:
+        angle = 60.0 * ((g - b) / (high - low))
+    elif high == g:
+        angle = 60.0 * (2.0 + (b - r) / (high - low))
+    else:
+        angle = 60.0 * (4.0 + (r - g) / (high - low))
+    return angle % 360.0
+
+
+def is_transmitted_light(name: str, emission_nm: float | None, nis_color: tuple[int, int, int] | None) -> bool:
+    """Transmitted light is a channel with no usable emission AND a sign.
+
+    The sign is a white NIS colour or a whole token of the name from the closed
+    list. A DIC channel that also records an emission wavelength is treated as
+    the fluorescence channel it claims to be.
+    """
+    if usable_emission(emission_nm) is not None:
+        return False
+    if nis_color is not None and tuple(nis_color) == (255, 255, 255):
+        return True
+    tokens = str(name or "").translate(_TOKEN_SEPARATORS).casefold().split()
+    return any(token in _TRANSMITTED_TOKENS for token in tokens)
+
+
+def _channel_kinds(channel_names: list[str], emission_nm: list, nis_colors: list) -> list[str]:
+    """``"blank"``, ``"transmitted"`` or ``"fluorescence"`` per channel."""
+    blanks = _blank_channel_indices_from_names(channel_names)
+    kinds = []
+    for index, name in enumerate(channel_names):
+        if index in blanks:
+            kinds.append("blank")
+        elif is_transmitted_light(name, emission_nm[index], nis_colors[index]):
+            kinds.append("transmitted")
+        else:
+            kinds.append("fluorescence")
+    return kinds
+
+
+def _padded(values, count: int) -> list:
+    """``values`` as a list of exactly ``count`` entries, padded with None."""
+    out = list(values or [])[:count]
+    out.extend([None] * (count - len(out)))
+    return out
+
+
+def channel_colormaps(channel_names, emission_nm=None, nis_colors=None) -> list[str]:
+    """The colormap of every channel of one file, by channel index.
+
+    Derived from the emission wavelength alone, with no table of dye names. The
+    answer depends on the FILE'S whole channel set and on nothing else, so
+    loading a subset, loading channels one at a time through Update or ticking
+    Black later never changes what a channel is shown in.
+
+    In order: a blank channel (name blank or black, or unnamed) is gray; a
+    transmitted-light channel is gray; every fluorescence channel of a
+    one-channel file is gray, because a one-channel image is a grayscale image;
+    then fluorescence channels with a wavelength are placed in ascending
+    wavelength (ties by the NIS colour's hue, then by index) and each takes its
+    natural hue if free, otherwise the first free hue of its move list, a
+    far-red channel choosing by distance; last, channels with no usable
+    wavelength take the fallback hues in index order.
+    """
+    names = [str(name or "") for name in (channel_names or [])]
+    count = len(names)
+    emission = [usable_emission(nm) for nm in _padded(emission_nm, count)]
+    colors = _padded(nis_colors, count)
+    out = ["gray"] * count
+    if count <= 1:
+        return out
+    kinds = _channel_kinds(names, emission, colors)
+    fluorescence = [index for index, kind in enumerate(kinds) if kind == "fluorescence"]
+    used: set[str] = set()
+
+    def take(index: int, hue: str) -> None:
+        out[index] = hue
+        if hue != "gray":
+            used.add(hue)
+
+    with_wavelength = [index for index in fluorescence if emission[index] is not None]
+
+    def _placement_key(i: int) -> tuple[int, float, float, int]:
+        # Within the 546-640 nm visible magenta bin, place in DESCENDING
+        # wavelength so the longer red probe (e.g. mCherry) keeps magenta and
+        # the shorter orange probe (e.g. Cy3, tdTomato) moves to yellow first.
+        nm = emission[i]
+        if nm <= 545:
+            return (0, nm, _nis_hue_angle(colors[i]), i)
+        if nm <= 640:
+            return (1, -nm, _nis_hue_angle(colors[i]), i)
+        return (2, nm, _nis_hue_angle(colors[i]), i)
+
+    for index in sorted(with_wavelength, key=_placement_key):
+        nm = emission[index]
+        natural = natural_hue(nm)
+        if natural not in used:
+            take(index, natural)
+        elif nm > 640:
+            take(index, _far_red_pick(used))
+        else:
+            take(index, next((hue for hue in _MOVE_LISTS[natural] if hue not in used), "gray"))
+    for index in fluorescence:
+        if emission[index] is None:
+            take(index, next((hue for hue in _FALLBACK_HUES if hue not in used), "gray"))
+    return out
+
+
+def colour_notes(channel_names, emission_nm=None, nis_colors=None, colormaps=None) -> list[str]:
+    """One sentence per channel that is not shown in its natural hue.
+
+    For the state line, which names each such channel once: a biologist who
+    sees Cy5 in cyan must be told it moved, and why in one clause.
+    """
+    names = [str(name or "") for name in (channel_names or [])]
+    count = len(names)
+    emission = [usable_emission(nm) for nm in _padded(emission_nm, count)]
+    colors = _padded(nis_colors, count)
+    shown = list(colormaps) if colormaps is not None else channel_colormaps(names, emission, colors)
+    if count <= 1:
+        return []
+    kinds = _channel_kinds(names, emission, colors)
+    # The labels the layers carry, so two channels called DAPI are "DAPI [C0]"
+    # and "DAPI [C1]" here as well.
+    labels = channel_labels(names)
+    notes = []
+    for index in range(count):
+        if kinds[index] != "fluorescence" or emission[index] is None or index >= len(shown):
+            continue
+        natural = natural_hue(emission[index])
+        if shown[index] != natural:
+            notes.append(f"{labels[index]} is shown in {shown[index]} because {natural} was taken")
+    return notes
+
+
+def display_defaults(colormaps, channel_index: int, *, base: bool, rgb: bool = False) -> dict[str, str]:
+    """What a layer is added with: its blending and, unless it is RGB, its colour.
+
+    ``base`` is whether this layer is the bottom-most of its composite (one
+    position of one file). The base paints over whatever lies below it and every
+    other layer of the composite adds onto the base, which is napari's own
+    ``channel_axis`` rule applied by list position. An RGB layer carries its own
+    colour and gets no colormap.
+    """
+    out = {"blending": BASE_BLENDING if base else STACK_BLENDING}
+    if not rgb:
+        out["colormap"] = str(colormaps[channel_index]) if 0 <= channel_index < len(colormaps or []) else "gray"
+    return out
+
+
 class LazyUnavailableError(RuntimeError):
     """This file cannot be read lazily, and nobody could be asked what to do instead.
 
@@ -390,10 +1199,10 @@ class LazyUnavailableError(RuntimeError):
 
     Catch it to fall back to an eager read deliberately::
 
-        from napari_nd2 import LazyUnavailableError
+        from napari_nd2_loader import LazyUnavailableError
 
         try:
-            layers = viewer.open("stack.nd2", plugin="napari-nd2")
+            layers = viewer.open("stack.nd2", plugin="napari-nd2-loader")
         except LazyUnavailableError as exc:
             print("not lazily readable:", exc)
     """
@@ -412,10 +1221,10 @@ class SourceChangedError(OSError):
     An ``OSError``, so a caller who already handles unreadable files handles this
     too::
 
-        from napari_nd2 import SourceChangedError
+        from napari_nd2_loader import SourceChangedError
 
         try:
-            layers = viewer.open("stack.nd2", plugin="napari-nd2")
+            layers = viewer.open("stack.nd2", plugin="napari-nd2-loader")
         except SourceChangedError as exc:
             print("replaced under us:", exc)
     """
@@ -587,6 +1396,15 @@ class FileFacts(NamedTuple):
     #: paired with a file that was replaced at the same path. None when the
     #: filesystem would not say, which every later check treats as a failure.
     stamp: FileStamp | None = None
+    #: Per channel, the emission wavelength in nm as the file wrote it (a
+    #: sentinel included) and the NIS-Elements display colour, both None when
+    #: the file did not say. What ``channel_colormaps`` works from.
+    channel_emission_nm: tuple[float | None, ...] = ()
+    channel_colors: tuple[tuple[int, int, int] | None, ...] = ()
+    #: Per-channel acquisition metadata (with ``magnification_source`` provenance)
+    #: and verbatim per-file Nikon ``text_info``.
+    channel_acquisition: tuple[dict[str, Any], ...] = ()
+    text_info: dict[str, str] | None = None
 
     @property
     def layer_axes(self) -> list[str]:
@@ -621,6 +1439,12 @@ class FileFacts(NamedTuple):
             "dtype": str(self.dtype),
             "is_rgb": self.is_rgb,
             "dask_chunk": self.dask_chunk,
+            "channel_emission_nm": list(self.channel_emission_nm),
+            "channel_colors": [None if color is None else list(color) for color in self.channel_colors],
+            "channel_acquisition": [
+                {**entry, "modality": list(entry.get("modality") or [])} for entry in self.channel_acquisition
+            ],
+            "text_info": dict(self.text_info or {}),
         }
 
 
@@ -657,10 +1481,14 @@ def read_file_facts(path: str) -> FileFacts:
         sizes = {str(k): int(v) for k, v in handle.sizes.items()}
         axes = list(sizes.keys())
         metadata = handle.metadata
+        experiment = _safe_experiment(handle)
+        text_info = _safe_text_info(handle)
         voxel_um = _safe_voxel_sizes_um(handle)
         dtype = _dtype_from_attributes(handle.attributes)
         is_rgb = bool(getattr(handle, "is_rgb", False))
         is_legacy = bool(getattr(handle, "is_legacy", False))
+        c_count = int(sizes.get("C", 1))
+        channel_acquisition = tuple(_safe_channel_acquisition(metadata, c_count, handle=handle))
         try:
             dask_chunk = tuple(int(c) for c in handle.to_dask(**LAZY_KWARGS).chunksize)
         except Exception as exc:
@@ -669,8 +1497,8 @@ def read_file_facts(path: str) -> FileFacts:
 
     check_unchanged(path, baseline, when="the file could be described")
 
-    c_count = int(sizes.get("C", 1))
     p_count = int(sizes.get("P", 1))
+    emission, colors = _safe_channel_spectra(metadata, c_count)
     return FileFacts(
         path=path,
         sizes=sizes,
@@ -678,11 +1506,15 @@ def read_file_facts(path: str) -> FileFacts:
         dtype=dtype,
         voxel_um=voxel_um,
         channel_names=_safe_channel_names(metadata, c_count),
-        position_names=_safe_position_names(metadata, p_count),
+        position_names=_safe_position_names(metadata, p_count, experiment=experiment),
         is_rgb=is_rgb,
         is_legacy=is_legacy,
         dask_chunk=dask_chunk,
         stamp=baseline,
+        channel_emission_nm=tuple(emission),
+        channel_colors=tuple(colors),
+        channel_acquisition=channel_acquisition,
+        text_info=text_info,
     )
 
 
@@ -781,12 +1613,12 @@ def resolve_strategy(facts: FileFacts, *, positions: int, channels: int, free_by
         return Strategy(mode, reason, eager, free, plane, stack, layers, insert_bytes=insert)
 
     if free is None:
-        return made("lazy", "Lazy (Dask), because free memory could not be read.")
+        return made("lazy", "Virtual stack, because free memory could not be read.")
     if eager > 0.5 * free:
-        return made("lazy", f"Lazy (Dask). An eager read would need {eager / 1024**3:.2f} GiB.")
+        return made("lazy", f"Virtual stack. Loading into memory would need {format_bytes(eager)}.")
     if "T" in facts.axes and int(facts.sizes.get("T", 1)) > 1:
-        return made("lazy", "Lazy (Dask), because of the time axis.")
-    return made("eager", f"Eager: {eager / 1024**3:.2f} GiB into memory.")
+        return made("lazy", "Virtual stack, because this is a time series.")
+    return made("eager", f"Load into memory: {format_bytes(eager)}.")
 
 
 def lazy_costs(
@@ -813,8 +1645,9 @@ def lazy_costs(
     second POSITION is a different index into the chunk grid and reads its own.
     There are two reads per position where a slider can move and one where none
     can: napari takes a slice at the origin when the layer is built and another
-    once the dimension sliders snap to the middle. The contrast limits reuse the
-    plane already materialised and read nothing.
+    once the dimension sliders snap to the middle. Initial contrast limits are
+    pre-sampled from 1-3 discarded frames before insertion and do not stay in
+    napari's cache.
 
     What each LAYER KEEPS of those blocks is the second half, and it does scale
     with channels. Each read materialises that layer's own single-channel plane
@@ -1004,13 +1837,13 @@ def update_peak(
 
 
 def format_bytes(num_bytes: int) -> str:
-    """GiB with one decimal, MiB below that, KiB below that.
+    """GB with one decimal, MB below that, KB below that (binary 1024 steps).
 
-    Powers of 1024, and named as such. The KiB tier is there so a small file does
-    not render as "0 MiB".
+    Uses MB/GB labels to match Fiji, macOS and Windows. The KB tier is there so
+    a small file does not render as "0 MB".
     """
     if num_bytes >= 1024**3:
-        return f"{num_bytes / 1024**3:.1f} GiB"
+        return f"{num_bytes / 1024**3:.1f} GB"
     if num_bytes >= 1024**2:
-        return f"{num_bytes / 1024**2:.0f} MiB"
-    return f"{num_bytes / 1024:.0f} KiB"
+        return f"{num_bytes / 1024**2:.0f} MB"
+    return f"{num_bytes / 1024:.0f} KB"

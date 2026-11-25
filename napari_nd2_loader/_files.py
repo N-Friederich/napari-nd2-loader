@@ -14,7 +14,7 @@ headless. The widget owns the pixels on screen and nothing else.
 
 An entry knows its layers through the identity registry, never through metadata
 or names. napari's Duplicate Layer copies metadata verbatim and a user is free to
-rename anything, so both would be guesses. See ``napari_nd2/_registry.py``.
+rename anything, so both would be guesses. See ``napari_nd2_loader/_registry.py``.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ import weakref
 from typing import Any
 from dataclasses import replace, dataclass
 
+from ._core import apply_contrast_limits_range
 from ._registry import METADATA_KEY, registry
 
 
@@ -177,13 +178,11 @@ class FileEntry:
     #: records which objects are here now.
     applied_pairs: frozenset = frozenset()
     #: How this row's layers were actually built, ``"lazy"`` or ``"eager"``, or
-    #: ``""`` for a row nothing has loaded. Written by every apply, a drop
-    #: included, and read off the layers rather than off the radio. Only Auto
-    #: consults it: Auto asks whether an eager read fits, and that answer moves
-    #: with the selection and with what else is running on the machine, so
-    #: re-asking it on every press would make a smaller selection rebuild the
-    #: layers that survived it. Auto is decided once per load.
+    #: ``""`` for a row nothing has loaded.
     resolved_memory: str = ""
+    #: Why this file could not be opened as a virtual stack, preserved across
+    #: row switches so returning to this row does not forget the failure.
+    lazy_failure: str = ""
 
     @property
     def name(self) -> str:
@@ -255,6 +254,8 @@ class FileList:
         selection: Selection,
         load_id: str | None,
         viewer=None,
+        *,
+        reuse_empty: bool = True,
     ) -> FileEntry:
         """Record a newly opened file, and say which row it is.
 
@@ -264,25 +265,15 @@ class FileList:
         viewer with nothing able to update them, rescale them or take them away.
 
         Three cases, in this order. A load id this list already has is that row,
-        refreshed. A row for this path that is not holding any layers takes the
-        new load, because an empty row beside a full one for the same file is
-        clutter rather than information, and because that is the row Update was
-        going to load into anyway. Anything else is a new row.
-
-        Args:
-            path: The file this load read, absolute.
-            snapshot: What the file said, kept so the panel can be refilled.
-            selection: What this row would load if Update were pressed.
-            load_id: The registry group this load's layers belong to, or None for
-                a row the panel has read and nothing has loaded yet.
-            viewer: Where the layers are, so that "not holding any layers" can be
-                asked. Without it the question has no answer and only an exactly
-                matching load id or a row that never had one is reused.
+        refreshed. When ``reuse_empty`` is True, a row for this path that is not
+        holding any layers takes the new load; drops pass ``reuse_empty=False``
+        so a re-drop never overwrites an unloaded row's remembered selection.
+        Anything else is a new row.
         """
         existing = None
         if load_id is not None:
             existing = next((entry for entry in self._entries if entry.load_id == load_id), None)
-        if existing is None:
+        if existing is None and reuse_empty:
             existing = next(
                 (entry for entry in reversed(self._entries) if entry.path == path and not self._holding(entry, viewer)),
                 None,
@@ -429,6 +420,7 @@ def note_read(viewer, path: str, snapshot: dict[str, Any], load_id: str | None, 
         # exactly the files people drop.
         mode = str(snapshot.get("strategy") or "lazy")
         for layer in layers:
+            apply_contrast_limits_range(layer)
             record = (getattr(layer, "metadata", {}) or {}).get(METADATA_KEY)
             if not isinstance(record, dict):
                 continue
@@ -447,7 +439,7 @@ def note_read(viewer, path: str, snapshot: dict[str, Any], load_id: str | None, 
                     stamp=snapshot.get("stamp"),
                 ),
             )
-    entry = for_viewer(viewer).add(path, snapshot, selection, load_id, viewer=viewer)
+    entry = for_viewer(viewer).add(path, snapshot, selection, load_id, viewer=viewer, reuse_empty=False)
     # What this read actually put in the viewer, so that a layer of it deleted by
     # hand is told apart from a pair the user has newly ticked.
     entry.applied_pairs = frozenset(entry.loaded_pairs(viewer))
@@ -458,6 +450,19 @@ def note_read(viewer, path: str, snapshot: dict[str, Any], load_id: str | None, 
         # nothing. Read off the layers rather than off the request, because a read
         # that asked for eager and fell back to lazy built lazy.
         entry.resolved_memory = "lazy" if all(is_lazy(layer) for layer in layers) else "eager"
+    # The base of the composite and the gallery, now that the group is registered
+    # and the right way up. Imported here because _display imports the registry.
+    try:
+        from ._display import watch, refresh, clamp_sliders_for_new_layers
+
+        watch(viewer)
+        refresh(viewer)
+        if layers:
+            clamp_sliders_for_new_layers(viewer, list(layers))
+    except Exception as exc:
+        from ._core import _suppressed
+
+        _suppressed("settle how this load is shown", exc)
     return entry
 
 
@@ -551,6 +556,19 @@ class UpdatePlan:
 
     A channel's box means "this channel is desired", so it stays ticked while one
     of its positions is missing. Nothing here unticks anything."""
+    undescribed: tuple[tuple[int, int], ...] = ()
+    """Pairs whose layer is ours and has lost its record, and is left as it is.
+
+    ``layer.metadata = {}`` in the console takes the description off a layer
+    without taking the layer. It is still ours by identity and the registry still
+    holds the recipe it was built from, so its pair is known; what is not known
+    any more is anything the record said, and nothing here rewrites it. The pair
+    is NOT added again, which would put a second layer beside the first, and the
+    layer is not removed, rebuilt or rescaled: it is named, and the way back is
+    to delete it, after which Update loads the pair again.
+
+    Like ``conflict``, one of these holds a group-wide change back: the layer
+    cannot follow the group, and half a group moved is worse than none."""
     blocked: str = ""
     """Why Update cannot run, or ``""`` when it can."""
 
@@ -570,16 +588,18 @@ class UpdatePlan:
         # These two are read with the button DISABLED, because there is nothing
         # to press, so the way out has to be in the sentence itself. A
         # notification would be behind a press that cannot happen.
+        stuck = len(self.conflict) + len(self.undescribed)
         if self.held_back and not self:
             return (
-                f"{len(self.conflict)} layer(s) hold data this plugin did not put there, and the other "
-                f"{len(self.held_back)} would be reloaded or rescaled with them, so nothing will be changed. "
-                "Delete those layers from the layer list to go on."
+                f"{self._stuck_layers()}, and the other "
+                f"{len(self.held_back)} would be reloaded or rescaled with {'it' if stuck == 1 else 'them'}, so "
+                f"nothing will be changed. Delete {'that layer' if stuck == 1 else 'those layers'} from the "
+                "layer list to go on."
             )
-        if self.conflict and not self:
+        if stuck and not self:
             return (
-                f"{len(self.conflict)} layer(s) hold data this plugin did not put there, so nothing will be "
-                "changed. Delete them from the layer list to go on."
+                f"{self._stuck_layers()}, so nothing will be changed. Delete "
+                f"{'it' if stuck == 1 else 'them'} from the layer list to go on."
             )
         if not self:
             return "Nothing to update: the viewer already matches this selection."
@@ -608,13 +628,49 @@ class UpdatePlan:
             if untouched:
                 parts.append(f"{len(untouched)} untouched")
         if self.conflict:
-            parts.append(f"{len(self.conflict)} left alone, their data is not ours")
+            parts.append(f"{len(self.conflict)} left alone: their pixels were replaced outside this plugin")
+        if self.undescribed:
+            count = len(self.undescribed)
+            parts.append(
+                f"{count} left as {'it is' if count == 1 else 'they are'}, "
+                f"{'its' if count == 1 else 'their'} description was cleared"
+            )
         if self.held_back:
-            parts.append(f"{len(self.held_back)} left, because the group cannot be changed as one")
+            count = len(self.held_back)
+            parts.append(
+                f"{count} left as {'it is' if count == 1 else 'they are'}, "
+                "because this file's layers can only be changed all together"
+            )
         return ", ".join(parts) + "." + restored
 
+    def _stuck_layers(self) -> str:
+        """The layers a press cannot act on, in one clause: taken over, or undescribed."""
+        clauses = []
+        if self.conflict:
+            count = len(self.conflict)
+            one = count == 1
+            clauses.append(
+                f"{count} layer{'' if one else 's'} hold{'s' if one else ''} data this plugin did not put there"
+            )
+        if self.undescribed:
+            count = len(self.undescribed)
+            one = count == 1
+            its = "its" if one else "their"
+            clauses.append(
+                f"{count} layer{'' if one else 's'} of this file {'has' if one else 'have'} lost {its} description "
+                f"({its} metadata was cleared) and nothing can say how to update {'it' if one else 'them'}"
+            )
+        return " and ".join(clauses)
 
-def plan_update(entry: FileEntry, viewer, *, lazy_wanted: bool, wanted: DesiredState | None = None) -> UpdatePlan:
+
+def plan_update(
+    entry: FileEntry,
+    viewer,
+    *,
+    lazy_wanted: bool,
+    wanted: DesiredState | None = None,
+    uncalibrated_axes: tuple[str, ...] = (),
+) -> UpdatePlan:
     """Work out the difference between what is loaded and what is selected.
 
     Pure, and that is deliberate: every decision Update makes can be checked
@@ -641,6 +697,8 @@ def plan_update(entry: FileEntry, viewer, *, lazy_wanted: bool, wanted: DesiredS
             truth for every number on screen stays the single source.
         wanted: The full desired state. Built from the selection when it is not
             given, which is what a caller that only knows the strategy gets.
+        uncalibrated_axes: Spatial axes without physical calibration in this
+            file; suppresses impossible pixel-to-µm transforms in the plan.
     """
     selection = entry.selection
     if not selection.positions:
@@ -660,7 +718,35 @@ def plan_update(entry: FileEntry, viewer, *, lazy_wanted: bool, wanted: DesiredS
     asked = selection.wanted()
     present = entry.loaded_pairs(viewer)
 
-    add = tuple(sorted(asked - set(present)))
+    # A layer of ours that has lost its record is not in `present`, so without
+    # this its pair would read as missing and be built a second time. The pair
+    # is known through the recipe, which lives in the registry and not on the
+    # layer, so the pair leaves `add` and the layer is named instead. A layer
+    # with neither record nor recipe stops the group below, like one with a
+    # record and no recipe: nothing can say what it is.
+    described = {id(layer) for layer in present.values()}
+    undescribed: list[tuple[int, int]] = []
+    nameless = 0
+    for layer in entry.layers(viewer):
+        if id(layer) in described:
+            continue
+        recipe = registry.recipe_of(viewer, layer)
+        if recipe is None:
+            nameless += 1
+            continue
+        undescribed.append((int(recipe.position), int(recipe.channel)))
+    if nameless:
+        one = nameless == 1
+        return UpdatePlan(
+            blocked=(
+                f"{nameless} of these layers {'has' if one else 'have'} lost {'its' if one else 'their'} "
+                f"description, and nothing recorded how {'it was' if one else 'they were'} built, so nothing "
+                f"was updated. Remove {'that layer' if one else 'those layers'} from the layer list and press "
+                "Update again."
+            )
+        )
+
+    add = tuple(sorted(asked - set(present) - set(undescribed)))
     staying = sorted(asked & set(present))
     # A pair this entry's last successful apply left in the viewer, that the panel
     # is still asking for, and that is not there. Nothing this plugin does removes
@@ -674,6 +760,7 @@ def plan_update(entry: FileEntry, viewer, *, lazy_wanted: bool, wanted: DesiredS
     conflict: list = []
     moved: list = []
     unknown: list = []
+    uncalibrated_skip = False
 
     # Unticking a channel is not permission to delete an array this plugin did
     # not put there. Overwriting one is refused below, and throwing it away is
@@ -714,7 +801,11 @@ def plan_update(entry: FileEntry, viewer, *, lazy_wanted: bool, wanted: DesiredS
         if recipe.strategy != wanted.strategy or recipe.resample != wanted.resample:
             replace.append(pair)
         elif recipe.coordinate_mode != wanted.coordinate_mode:
-            transform.append(pair)
+            if wanted.coordinate_mode == "physical" and uncalibrated_axes:
+                uncalibrated_skip = True
+                keep.append(pair)
+            else:
+                transform.append(pair)
         else:
             keep.append(pair)
 
@@ -738,13 +829,15 @@ def plan_update(entry: FileEntry, viewer, *, lazy_wanted: bool, wanted: DesiredS
             )
         )
 
-    if conflict and (replace or transform):
+    if (conflict or undescribed) and (replace or transform):
         # A strategy, resample or coordinate change is a change to the whole
         # group, and one layer of it cannot be touched. Half a group in microns
         # beside half in pixels, or half reloaded at a new shape, is worse than
         # not doing it. The adds of the same press go with it: a new layer is
         # built on the footing the panel is asking for, so letting one in makes
-        # the same split by the other door.
+        # the same split by the other door. An undescribed layer holds the
+        # group back for the same reason: its record is gone, so it cannot
+        # follow the group, and the press would refuse it at the door.
         held_back = tuple(sorted(replace + transform + list(add)))
         keep.extend(replace)
         keep.extend(transform)
@@ -754,6 +847,16 @@ def plan_update(entry: FileEntry, viewer, *, lazy_wanted: bool, wanted: DesiredS
         restored = ()
     else:
         held_back = ()
+
+    if uncalibrated_skip and not (add or replace or transform or remove or held_back or conflict or undescribed):
+        one = len(uncalibrated_axes) == 1
+        axes_text = ", ".join(uncalibrated_axes)
+        return UpdatePlan(
+            blocked=(
+                f"Cannot switch to µm: {axes_text} {'is' if one else 'are'} uncalibrated in this file, "
+                "so its layers stay in pixels."
+            )
+        )
 
     return UpdatePlan(
         add=tuple(add),
@@ -765,13 +868,8 @@ def plan_update(entry: FileEntry, viewer, *, lazy_wanted: bool, wanted: DesiredS
         held_back=held_back,
         refused_removal=tuple(sorted(refused_removal)),
         restored=restored,
+        undescribed=tuple(sorted(undescribed)),
     )
-
-
-def _recorded_mode(layer) -> str | None:
-    """The coordinate mode a layer's own record claims, or None."""
-    record = (getattr(layer, "metadata", {}) or {}).get(METADATA_KEY)
-    return record.get("coordinate_mode") if isinstance(record, dict) else None
 
 
 # --- which way up a load goes --------------------------------------------

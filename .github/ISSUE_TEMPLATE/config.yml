@@ -4,7 +4,7 @@ contact_links:
     url: https://forum.image.sc/tag/napari
     about: >-
       Usage questions reach more people on the image.sc forum than in an issue.
-      Tag the post with napari, and mention napari-nd2 so it finds me.
+      Tag the post with napari, and mention napari-nd2-loader so it finds me.
   - name: A file that nd2 itself cannot read
     url: https://github.com/tlambert03/nd2/issues
     about: >-

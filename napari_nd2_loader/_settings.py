@@ -18,13 +18,16 @@ from dataclasses import dataclass
 
 @dataclass
 class ND2Settings:
-    """Display preferences for ND2 layers loaded into one viewer.
+    """Session defaults for ND2 files opened in one viewer.
 
     Attributes:
-        use_physical_scale: Whether layers are given their physical micron scale.
-            Off by default, so labels drawn at scale ``(1, 1, 1)`` overlay the
-            image exactly. The physical scale is kept on every layer's metadata
-            either way, so nothing is lost by leaving this off.
+        use_physical_scale: Default Units radio state when a fresh panel opens
+            or a new file is browsed in this viewer. Off by default (Pixels),
+            so masks drawn at scale 1 overlay the image pixel for pixel.
+            Changing this setting seeds newly opened rows only; it does not
+            alter existing rows, already-loaded layers, or drag-and-drop loads
+            (which always load in pixels). The physical voxel size is kept on
+            every layer's metadata either way.
     """
 
     use_physical_scale: bool = False
@@ -69,15 +72,17 @@ def get_settings(viewer: Any | None = None) -> ND2Settings:
 
 
 def use_physical_scale(viewer: Any | None = None) -> bool:
-    """Return whether ND2 layers should load with physical (micron) scale."""
+    """Return the default Units radio state for new files in ``viewer``."""
     return get_settings(viewer).use_physical_scale
 
 
 def set_use_physical_scale(value: bool, viewer: Any | None = None) -> None:
-    """Set whether ND2 layers should load with physical (micron) scale.
+    """Set the default Units radio state for new files in ``viewer``.
 
-    Without a viewer this sets the process default, which newly seen viewers
-    inherit. Viewers that already have settings are unaffected.
+    Seeds newly opened panels and newly browsed files without touching existing
+    file rows, already-loaded layers, or drag-and-drop loads (which stay in
+    pixels). Without a viewer this sets the process default, which newly seen
+    viewers inherit. Viewers that already have settings are unaffected.
     """
     get_settings(viewer).use_physical_scale = bool(value)
 

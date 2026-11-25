@@ -59,9 +59,9 @@ body:
     attributes:
       label: Versions
       description: >-
-        Paste the output of `napari --info`, or at least the napari, napari-nd2,
+        Paste the output of `napari --info`, or at least the napari, napari-nd2-loader,
         nd2, numpy and Qt binding versions.
-      placeholder: napari 0.8.0, napari-nd2 0.1.0, nd2 0.11.3, numpy 2.5.2, PyQt6 6.11.0, macOS 15
+      placeholder: napari 0.8.0, napari-nd2-loader 0.1.0, nd2 0.11.3, numpy 2.5.2, PyQt6 6.11.0, macOS 15
     validations:
       required: true
 

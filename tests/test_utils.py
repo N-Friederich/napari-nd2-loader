@@ -1,11 +1,11 @@
-"""Tests for Qt-free loading helpers in napari_nd2._utils."""
+"""Tests for Qt-free loading helpers in napari_nd2_loader._utils."""
 
 from __future__ import annotations
 
 import numpy as np
 
-from napari_nd2 import _utils
-from napari_nd2._utils import (
+from napari_nd2_loader import _utils
+from napari_nd2_loader._utils import (
     shape_after_zoom,
     available_ram_bytes,
 )
@@ -32,7 +32,7 @@ def test_shape_after_zoom_matches_what_scipy_computes() -> None:
 
 def test_a_zero_length_axis_is_refused_before_it_reaches_scipy() -> None:
     """Which is why the floor is not needed. The guard catches it first."""
-    from napari_nd2._utils import degenerate_axes
+    from napari_nd2_loader._utils import degenerate_axes
 
     assert degenerate_axes((4,), [0.1]) == [0]
 
@@ -67,7 +67,7 @@ def test_get_reader_accepts_a_pathlib_path() -> None:
     """
     from pathlib import Path
 
-    from napari_nd2 import get_reader
+    from napari_nd2_loader import get_reader
 
     assert get_reader(Path("/data/sample.nd2")) is not None
     assert get_reader([Path("/data/sample.nd2")]) is not None

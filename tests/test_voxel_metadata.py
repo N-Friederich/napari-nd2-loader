@@ -13,9 +13,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-import napari_nd2._widget as widget_module
-from napari_nd2 import _settings
-from napari_nd2._widget import _safe_voxel_sizes_um
+import napari_nd2_loader._widget as widget_module
+from napari_nd2_loader import _settings
+from napari_nd2_loader._widget import _safe_voxel_sizes_um
 
 from ._fakes import FakeLayer, FakeViewer, make_nd2_class, patch_nd2_file
 
@@ -124,31 +124,32 @@ def test_a_partly_calibrated_file_loads_in_pixels_rather_than_a_mixed_scale(qtbo
 
     assert tuple(layer.scale) == (1.0, 1.0, 1.0)
     assert layer.metadata["physical_scale"] == (None, 0.1, 0.1)
-    assert layer.metadata["napari_nd2"]["coordinate_mode"] == "pixel"
+    assert layer.metadata["napari_nd2_loader"]["coordinate_mode"] == "pixel"
     assert any("calibrat" in note.lower() for note in notes), notes
     # The control must not go on showing a mode that was not applied.
     assert widget._units_pixels_radio.isChecked() is True
     assert widget._units_physical_radio.isChecked() is False
 
 
-def test_physical_button_skips_partly_calibrated_layers_and_says_why(qtbot, monkeypatch) -> None:
-    """A click with no visible effect has to name the reason it had none."""
+def test_physical_update_refuses_partly_calibrated_layers_and_says_why(qtbot, monkeypatch) -> None:
+    """An uncalibrated spatial axis is blocked before Update and names why."""
     notes: list[str] = []
     widget, layer = _load(qtbot, monkeypatch, voxel=(None, 0.1, 0.1), isotropic=False, notes=notes)
 
-    viewer = widget.viewer
-    viewer.layers.selection.append(layer)
     notes.clear()
-    widget._apply_scale_to_group(physical=True)
+    widget._units_physical_radio.setChecked(True)
+    assert widget._current_plan().blocked
+    assert "uncalibrated" in widget._current_plan().blocked.lower()
+    widget._update_into_napari()
 
     assert tuple(layer.scale) == (1.0, 1.0, 1.0)  # unchanged: cannot set a complete scale
-    assert notes and "calibrat" in notes[0].lower(), notes
+    assert notes and "uncalibrated" in notes[0].lower(), notes
 
 
-def test_pixel_button_leaves_foreign_layers_alone(qtbot, monkeypatch) -> None:
-    """The scale buttons act on layers this plugin loaded, not on the selection."""
+def test_pixel_update_leaves_foreign_layers_alone(qtbot, monkeypatch) -> None:
+    """Rescaling through Update acts on layers this plugin loaded, never on foreign layers."""
     notes: list[str] = []
-    widget, nd2_layer = _load(qtbot, monkeypatch, voxel=(2.0, 0.5, 0.5), isotropic=False, notes=notes)
+    widget, nd2_layer = _load(qtbot, monkeypatch, voxel=(2.0, 0.5, 0.5), isotropic=False, physical=True, notes=notes)
 
     viewer = widget.viewer
     foreign = FakeLayer(np.zeros((4, 8, 6)), name="someone_elses", scale=(3.0, 0.25, 0.25))
@@ -157,7 +158,8 @@ def test_pixel_button_leaves_foreign_layers_alone(qtbot, monkeypatch) -> None:
     viewer.layers.selection.append(foreign)
 
     notes.clear()
-    widget._apply_scale_to_group(physical=False)
+    widget._units_pixels_radio.setChecked(True)
+    widget._update_into_napari()
 
     assert tuple(foreign.scale) == (3.0, 0.25, 0.25)  # untouched
     assert tuple(nd2_layer.scale) == (1.0, 1.0, 1.0)
@@ -198,7 +200,8 @@ def test_an_axis_the_file_marks_uncalibrated_is_recorded_as_none(
     widget.set_path("/data/sample.nd2")
 
     assert widget._voxel_um == expected
-    assert ("uncalibrated" in widget._voxel_label.text()) is flagged
+    voxel_text = widget._voxel_label.text()
+    assert ("uncalibrated" in voxel_text or "not recorded" in voxel_text) is flagged
 
 
 def test_physical_units_say_the_load_stays_in_pixels(qtbot, monkeypatch) -> None:
@@ -260,21 +263,22 @@ class TestTheCoordinateModeIsRecordedNotInferred:
 
         assert tuple(layer.scale) == (1.0, 1.0, 1.0)
         assert layer.metadata["physical_scale"] == (1.0, 1.0, 1.0)
-        assert layer.metadata["napari_nd2"]["coordinate_mode"] == mode
+        assert layer.metadata["napari_nd2_loader"]["coordinate_mode"] == mode
 
         widget.viewer.layers.selection.select_only(layer)
         widget._update_layer_state_label()
-        assert widget._unit_um_button.isChecked() is physical
-        assert widget._unit_px_button.isChecked() is (not physical)
         assert ("µm" in widget._layer_state_label.text()) is physical
+        assert ("px" in widget._layer_state_label.text()) is (not physical)
 
-    def test_the_button_rewrites_the_record(self, qtbot, monkeypatch) -> None:
-        """Or the stored mode goes stale the first time anyone presses it."""
+    def test_update_rewrites_the_record(self, qtbot, monkeypatch) -> None:
+        """Or the stored mode goes stale after a coordinate switch."""
         widget, layer = self._one_micron(qtbot, monkeypatch, physical=False)
         widget.viewer.layers.selection.select_only(layer)
 
-        widget._apply_scale_to_group(physical=True)
-        assert layer.metadata["napari_nd2"]["coordinate_mode"] == "physical"
+        widget._units_physical_radio.setChecked(True)
+        widget._update_into_napari()
+        assert layer.metadata["napari_nd2_loader"]["coordinate_mode"] == "physical"
 
-        widget._apply_scale_to_group(physical=False)
-        assert layer.metadata["napari_nd2"]["coordinate_mode"] == "pixel"
+        widget._units_pixels_radio.setChecked(True)
+        widget._update_into_napari()
+        assert layer.metadata["napari_nd2_loader"]["coordinate_mode"] == "pixel"

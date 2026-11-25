@@ -1,5 +1,5 @@
 name: Something else is broken
-description: The widget, the scale toggle, resampling or the 2D/3D switch misbehaves
+description: The ND2 Loader panel, units switching, gallery, resizing, or 2D/3D view misbehaves
 labels: ["bug"]
 body:
   - type: textarea
@@ -21,8 +21,8 @@ body:
     id: versions
     attributes:
       label: Versions
-      description: The output of `napari --info`, or the napari, napari-nd2, nd2 and Qt binding versions.
-      placeholder: napari 0.8.0, napari-nd2 0.1.0, nd2 0.11.3, PySide6 6.11.1, Windows 11
+      description: The output of `napari --info`, or the napari, napari-nd2-loader, nd2 and Qt binding versions.
+      placeholder: napari 0.10.0, napari-nd2-loader 0.1.0, nd2 0.11.2, PyQt6 6.10.2, macOS
     validations:
       required: true
 
@@ -32,9 +32,9 @@ body:
       label: Which of these were on?
       description: Only if they are relevant to what broke.
       options:
-        - label: Use physical scale metadata (µm)
-        - label: Use Dask (lazy loading), forced on
-        - label: Use Dask, forced off
-        - label: Make isotropic
-        - label: Manual XYZ reshape
-        - label: The layer was in 3D view
+        - label: "Units: Calibrated (µm)"
+        - label: "Memory: Use virtual stack"
+        - label: "Memory: Load into memory"
+        - label: "Advanced: resize the image - Isotropic"
+        - label: "Advanced: resize the image - Custom size"
+        - label: The viewer was in 3D view

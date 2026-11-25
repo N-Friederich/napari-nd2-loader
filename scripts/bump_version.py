@@ -107,12 +107,12 @@ def bump_changelog(version: str, date: str) -> tuple[Path, str]:
     text = _sub_once(
         text,
         r"^\[Unreleased\]: .*$",
-        f"[Unreleased]: https://github.com/N-Friederich/napari-nd2/compare/v{version}...HEAD",
+        f"[Unreleased]: https://github.com/N-Friederich/napari-nd2-loader/compare/v{version}...HEAD",
         "CHANGELOG.md Unreleased link",
     )
     if not re.search(rf"^\[{re.escape(version)}\]: ", text, re.M):
         text = text.rstrip("\n") + (
-            f"\n[{version}]: https://github.com/N-Friederich/napari-nd2/releases/tag/v{version}\n"
+            f"\n[{version}]: https://github.com/N-Friederich/napari-nd2-loader/releases/tag/v{version}\n"
         )
     return path, text
 
@@ -160,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         "\nNothing was committed. Review the diff, then:\n"
         f"    git commit -am 'Release {args.version}'\n"
-        f"    git tag -a v{args.version} -m 'napari-nd2 {args.version}'\n"
+        f"    git tag -a v{args.version} -m 'napari-nd2-loader {args.version}'\n"
         f"    git push origin main v{args.version}"
     )
     return 0

@@ -25,29 +25,32 @@ pinner = importlib.util.module_from_spec(_spec)
 sys.modules["pin_readme_assets"] = pinner
 _spec.loader.exec_module(pinner)
 
-BASE = "https://raw.githubusercontent.com/N-Friederich/napari-nd2"
+RAW_BASE = "https://raw.githubusercontent.com/N-Friederich/napari-nd2-loader"
+BLOB_BASE = "https://github.com/N-Friederich/napari-nd2-loader/blob"
 
 SAMPLE = """\
 ![demo](docs/demo.gif)
 [data](docs/SAMPLE_DATA.md) and [licence](LICENSE)
-![old](https://raw.githubusercontent.com/N-Friederich/napari-nd2/0123456/docs/screenshot-panel.png)
-[napari](https://napari.org) [pypi](https://pypi.org/project/napari-nd2/) [anchor](#citing) [mail](mailto:x@y.z)
+![old](https://raw.githubusercontent.com/N-Friederich/napari-nd2-loader/0123456/docs/screenshot-panel.png)
+[old-doc](https://github.com/N-Friederich/napari-nd2-loader/blob/0123456/docs/DETAILS.md)
+[napari](https://napari.org) [pypi](https://pypi.org/project/napari-nd2-loader/) [anchor](#citing) [mail](mailto:x@y.z)
 """
 
 
-def test_relative_paths_become_absolute_raw_urls_pinned_to_the_ref() -> None:
+def test_relative_paths_become_absolute_urls_pinned_to_the_ref() -> None:
     text, _ = pinner.rewrite(SAMPLE, "v0.1.0")
 
-    assert f"![demo]({BASE}/v0.1.0/docs/demo.gif)" in text
-    assert f"[data]({BASE}/v0.1.0/docs/SAMPLE_DATA.md)" in text
-    assert f"[licence]({BASE}/v0.1.0/LICENSE)" in text
+    assert f"![demo]({RAW_BASE}/v0.1.0/docs/demo.gif)" in text
+    assert f"[data]({BLOB_BASE}/v0.1.0/docs/SAMPLE_DATA.md)" in text
+    assert f"[licence]({BLOB_BASE}/v0.1.0/LICENSE)" in text
     assert "](docs/" not in text and "](LICENSE)" not in text
 
 
 def test_a_url_pinned_to_another_ref_is_re_pointed() -> None:
     text, _ = pinner.rewrite(SAMPLE, "v0.1.0")
 
-    assert f"![old]({BASE}/v0.1.0/docs/screenshot-panel.png)" in text
+    assert f"![old]({RAW_BASE}/v0.1.0/docs/screenshot-panel.png)" in text
+    assert f"[old-doc]({BLOB_BASE}/v0.1.0/docs/DETAILS.md)" in text
     assert "0123456" not in text
 
 
@@ -55,10 +58,10 @@ def test_other_urls_and_anchors_are_left_alone() -> None:
     text, urls = pinner.rewrite(SAMPLE, "v0.1.0")
 
     assert "[napari](https://napari.org)" in text
-    assert "[pypi](https://pypi.org/project/napari-nd2/)" in text
+    assert "[pypi](https://pypi.org/project/napari-nd2-loader/)" in text
     assert "[anchor](#citing)" in text
     assert "[mail](mailto:x@y.z)" in text
-    assert len(urls) == 4, urls
+    assert len(urls) == 5, urls
 
 
 def test_running_it_twice_is_the_same_as_once() -> None:
@@ -76,6 +79,6 @@ def test_the_committed_readme_has_only_relative_repository_paths() -> None:
     """
     readme = pinner.README.read_text()
 
-    assert "raw.githubusercontent.com/N-Friederich/napari-nd2" not in readme
+    assert "raw.githubusercontent.com/N-Friederich/napari-nd2-loader" not in readme
     _, urls = pinner.rewrite(readme, "v0.1.0")
     assert {url.rsplit("/", 1)[-1] for url in urls} >= {"demo.gif", "screenshot-panel.png", "screenshot-loaded.png"}

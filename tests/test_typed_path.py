@@ -19,9 +19,9 @@ import numpy as np
 import pytest
 from napari.components import ViewerModel
 
-import napari_nd2._widget as widget_module
-from napari_nd2._widget import ND2ReaderWidget
-from napari_nd2._registry import registry
+import napari_nd2_loader._widget as widget_module
+from napari_nd2_loader._widget import ND2ReaderWidget
+from napari_nd2_loader._registry import registry
 
 from ._fakes import make_nd2_class, patch_nd2_file
 

@@ -65,7 +65,18 @@ def _validate_rgb(data, rgb) -> None:
 
 
 class FakeLayer:
-    def __init__(self, data, name=None, scale=None, axis_labels=None, metadata=None, rgb=False):
+    def __init__(
+        self,
+        data,
+        name=None,
+        scale=None,
+        axis_labels=None,
+        metadata=None,
+        rgb=False,
+        blending="translucent_no_depth",
+        colormap="gray",
+        contrast_limits=None,
+    ):
         _validate_rgb(data, rgb)
         self.data = data
         self.name = name
@@ -75,15 +86,36 @@ class FakeLayer:
         # As given, not bool(rgb): napari stores the object it was handed, so
         # Image(..., rgb='yes').rgb is the string 'yes'.
         self.rgb = rgb if rgb is not None else False
-        self.visible = True
+        # napari's add_image defaults when neither is given.
+        self.blending = blending
+        self.colormap = colormap
+        self.contrast_limits = tuple(float(v) for v in contrast_limits) if contrast_limits is not None else None
+        self.contrast_limits_range = self.contrast_limits
+        self._visible = True
         self.opacity = 1.0
         self.units = None
+        # napari's per-layer emitter group, as far as the display rules use it.
+        self.events = types.SimpleNamespace(visible=_Event(), blending=_Event())
+
+    @property
+    def visible(self):
+        return self._visible
+
+    @visible.setter
+    def visible(self, value):
+        """napari emits on change, and the display rules re-derive the base on it."""
+        changed = bool(value) != self._visible
+        self._visible = bool(value)
+        if changed:
+            self.events.visible.emit(self._visible)
 
     @property
     def ndim(self):
         """Dimensions the layer presents. The RGB sample axis is not one of them."""
-        raw = int(getattr(self.data, "ndim", np.asarray(self.data).ndim))
-        return raw - 1 if self.rgb else raw
+        raw = getattr(self.data, "ndim", None)
+        if raw is None:
+            raw = np.asarray(self.data).ndim
+        return int(raw) - (1 if self.rgb else 0)
 
 
 class _EmitterGroup(_Event):
@@ -96,10 +128,12 @@ class _EmitterGroup(_Event):
     def __init__(self):
         super().__init__()
         self.changed = _Event()
-        # napari's LayerList.events carries these two, and the bridge and the
-        # annotation warning both watch them.
+        # napari's LayerList.events carries these, and the bridge, the annotation
+        # warning and the display rules watch them.
         self.inserted = _Event()
         self.removed = _Event()
+        self.moved = _Event()
+        self.reordered = _Event()
 
     def emit(self, value=None):
         self.changed.emit(value)
@@ -224,6 +258,30 @@ class FakeLayers(list):
         self.selection.discard(item)
         return item
 
+    def move(self, src_index, dest_index):
+        """napari's ``EventedList.move``: ``dest_index`` is read in the pre-move list.
+
+        Ends in one ``reordered``, as napari's does.
+        """
+        item = list.pop(self, src_index)
+        if dest_index > src_index:
+            dest_index -= 1
+        list.insert(self, dest_index, item)
+        self.events.moved.emit((src_index, dest_index))
+        self.events.reordered.emit()
+
+    def move_multiple(self, sources, dest_index):
+        """napari's: the sources, in the order given, re-inserted before ``dest_index``."""
+        items = [list.__getitem__(self, index) for index in sources]
+        remaining = [layer for layer in self if all(layer is not item for item in items)]
+        before = sum(1 for index in sources if index < dest_index)
+        insert_at = dest_index - before
+        for offset, item in enumerate(items):
+            remaining.insert(insert_at + offset, item)
+        list.clear(self)
+        list.extend(self, remaining)
+        self.events.reordered.emit()
+
 
 class _Camera:
     """As much of napari's camera as the widget touches."""
@@ -234,17 +292,42 @@ class _Camera:
 
 
 class _Grid:
-    """napari's ``GridCanvas`` fields, with its defaults.
+    """napari's ``GridCanvas`` fields, with its defaults, and its two events.
 
     On napari 0.7.0 the model fields are exactly ``enabled``, ``shape``,
-    ``spacing`` and ``stride``, defaulting to False, (-1, -1), 0.0 and 1.
+    ``spacing`` and ``stride``, defaulting to False, (-1, -1), 0.0 and 1. The
+    evented model emits ``enabled`` and ``stride`` on CHANGE, not on every
+    assignment, and so does this.
     """
 
     def __init__(self):
-        self.enabled = False
-        self.stride = 1
+        self._enabled = False
+        self._stride = 1
         self.shape = (-1, -1)
         self.spacing = 0.0
+        self.events = types.SimpleNamespace(enabled=_Event(), stride=_Event())
+
+    @property
+    def enabled(self):
+        return self._enabled
+
+    @enabled.setter
+    def enabled(self, value):
+        changed = bool(value) != self._enabled
+        self._enabled = bool(value)
+        if changed:
+            self.events.enabled.emit(self._enabled)
+
+    @property
+    def stride(self):
+        return self._stride
+
+    @stride.setter
+    def stride(self, value):
+        changed = int(value) != self._stride
+        self._stride = int(value)
+        if changed:
+            self.events.stride.emit(self._stride)
 
 
 class FakeViewer:
@@ -265,7 +348,8 @@ class FakeViewer:
         self.camera.angles = (0.0, 0.0, 90.0)
 
     def add_image(self, data, name=None, scale=None, axis_labels=None, rgb=False, **kw):
-        layer = FakeLayer(data, name=name, scale=scale, axis_labels=axis_labels, rgb=rgb)
+        shown = {key: kw[key] for key in ("blending", "colormap", "contrast_limits") if key in kw}
+        layer = FakeLayer(data, name=name, scale=scale, axis_labels=axis_labels, rgb=rgb, **shown)
         self.layers.append(layer)
         # napari selects each layer it adds and makes it active, and the widget
         # relies on that after a Load.

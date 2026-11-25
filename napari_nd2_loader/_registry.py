@@ -52,7 +52,7 @@ from ._core import _suppressed
 #: Where the per-layer description lives in ``layer.metadata``. Namespaced, so it
 #: cannot collide with another plugin's keys. It is a description and never a
 #: credential: nothing decides ownership by reading it.
-METADATA_KEY = "napari_nd2"
+METADATA_KEY = "napari_nd2_loader"
 
 
 @dataclass(frozen=True)
@@ -78,17 +78,40 @@ class LayerRecord:
     #: hand. This is what the acquisition called it. Defaulted, so positional
     #: construction still works.
     channel_name: str = ""
+    #: The blending and colormap this plugin gave the layer, or ``""`` when it
+    #: gave none. The blending is re-derived after every load, update and
+    #: reorder, and ONLY where the layer still carries the value recorded here:
+    #: a value somebody changed by hand is never touched, and a layer whose
+    #: record is gone counts as theirs. The colormap is recorded for the same
+    #: reason and for bug reports; nothing re-derives it.
+    blending: str = ""
+    colormap: str = ""
+    #: Normalised position name from the file (whitespace collapsed), or ``""`` when unnamed or equal to ``pos{i}``.
+    position_name: str = ""
+    #: Per-channel acquisition facts (with magnification provenance) and Nikon text info.
+    acquisition: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """A plain dict, so ``layer.metadata`` stays ordinary data."""
-        return {
+        out: dict[str, Any] = {
             "load_id": self.load_id,
             "source_path": self.source_path,
             "position_index": self.position_index,
             "channel_index": self.channel_index,
             "coordinate_mode": self.coordinate_mode,
             "channel_name": self.channel_name,
+            "blending": self.blending,
+            "colormap": self.colormap,
         }
+        if self.position_name:
+            out["position_name"] = self.position_name
+        if self.acquisition is not None:
+            out["acquisition"] = {
+                **self.acquisition,
+                "modality": list(self.acquisition.get("modality") or []),
+                "text_info": dict(self.acquisition.get("text_info") or {}),
+            }
+        return out
 
 
 @dataclass
@@ -407,6 +430,24 @@ class LoadRegistry:
         """What the file said when this load was made, for refilling the widget."""
         group = (self._by_viewer.get(viewer) or {}).get(load_id)
         return dict(group.snapshot) if group else {}
+
+    def owners(self, viewer, present: list | None = None) -> dict[int, str]:
+        """``id(layer) -> load_id`` for every layer of ours in the viewer, in one pass.
+
+        For callers that walk the whole layer list once: ``load_id_of`` per
+        layer would scan every group for every layer. The ids are safe for the
+        same reason as in ``layers_of``: the caller holds the viewer's list for
+        the duration, so every id belongs to a live object.
+        """
+        here = self._present(viewer) if present is None else present
+        self.prune(viewer, present=here)
+        alive: dict[int, str] = {}
+        for load_id, group in (self._by_viewer.get(viewer) or {}).items():
+            for ref in group.refs:
+                layer = ref()
+                if layer is not None:
+                    alive[id(layer)] = load_id
+        return {id(layer): alive[id(layer)] for layer in here if id(layer) in alive}
 
     def our_layers(self, viewer) -> list:
         """Every layer in the viewer that this plugin loaded, in viewer order."""

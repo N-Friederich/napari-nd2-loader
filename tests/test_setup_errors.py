@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 from napari.components import ViewerModel
 
-from napari_nd2._widget import ND2ReaderWidget
+from napari_nd2_loader._widget import ND2ReaderWidget
 
 from ._fakes import FakeViewer
 
@@ -71,7 +71,7 @@ def test_a_viewer_without_a_connectable_selection_is_logged_not_swallowed(qtbot,
             # An object with no connect at all.
             self.layers.selection.events = types.SimpleNamespace(changed=None)
 
-    with caplog.at_level(logging.WARNING, logger="napari_nd2"):
+    with caplog.at_level(logging.WARNING, logger="napari_nd2_loader"):
         widget = ND2ReaderWidget(_NoEvents())
         qtbot.addWidget(widget)
 
@@ -106,13 +106,13 @@ def test_a_metadata_fallback_is_recorded_at_debug(qtbot, caplog, monkeypatch) ->
     They are still recorded: a file whose voxel_size raises otherwise produces
     three Nones and no trace of why.
     """
-    from napari_nd2._widget import _safe_voxel_sizes_um
+    from napari_nd2_loader._widget import _safe_voxel_sizes_um
 
     class _Raises:
         def voxel_size(self):
             raise OSError("truncated")
 
-    with caplog.at_level(logging.DEBUG, logger="napari_nd2"):
+    with caplog.at_level(logging.DEBUG, logger="napari_nd2_loader"):
         assert _safe_voxel_sizes_um(_Raises()) == {"Z": None, "Y": None, "X": None}
 
     assert any("voxel size" in record.getMessage() for record in caplog.records), caplog.records
@@ -129,7 +129,7 @@ def test_reading_a_viewer_that_refuses_its_layer_list_is_logged(qtbot, caplog) -
             raise AttributeError("no layers here")
 
     widget.viewer.layers = _Hostile()
-    with caplog.at_level(logging.WARNING, logger="napari_nd2"):
+    with caplog.at_level(logging.WARNING, logger="napari_nd2_loader"):
         assert widget._plugin_layers() == []
 
     assert any("layer list" in record.getMessage() for record in caplog.records), caplog.records
@@ -184,16 +184,27 @@ class TestAFailedConstructionLeavesNothingOnTheViewer:
         other two, the annotation warning and the preview under Update. Without
         this, every assertion below could pass on a widget that connects nothing
         at all.
+
+        A third on each of inserted and removed belongs to the display rules
+        (``_display.watch``), which follow the VIEWER and not the dock: a drop
+        with the dock closed still gets its base and its gallery. It is
+        connected once per viewer, so a second panel adds none, and it stays
+        when the panel closes, by design.
         """
         viewer = ViewerModel()
         assert _viewer_listener_counts(viewer) == (0, 3, 3)
 
         widget = ND2ReaderWidget(viewer)
         qtbot.addWidget(widget)
-        assert _viewer_listener_counts(viewer) == (1, 5, 5)
+        assert _viewer_listener_counts(viewer) == (1, 6, 6)
+
+        second = ND2ReaderWidget(viewer)
+        qtbot.addWidget(second)
+        assert _viewer_listener_counts(viewer) == (2, 8, 8)
+        second.close()
 
         widget.close()
-        assert _viewer_listener_counts(viewer) == (0, 3, 3)
+        assert _viewer_listener_counts(viewer) == (0, 4, 4)
 
     @pytest.mark.parametrize("step", ["_update_layer_state_label", "_refresh_annotation_warning", "_rebuild_file_rows"])
     def test_a_failure_after_the_connects_leaves_nothing(self, qtbot, monkeypatch, step) -> None:
@@ -248,7 +259,7 @@ class TestAFailedConstructionLeavesNothingOnTheViewer:
             raise TypeError("connect signature disagrees")
 
         viewer.layers.events.removed.connect = _refuses
-        with caplog.at_level(logging.WARNING, logger="napari_nd2"):
+        with caplog.at_level(logging.WARNING, logger="napari_nd2_loader"):
             widget = ND2ReaderWidget(viewer)
         qtbot.addWidget(widget)
 
@@ -264,6 +275,12 @@ class TestAFailedConstructionLeavesNothingOnTheViewer:
         close, and that is the whole mechanism.
         """
         viewer = ViewerModel()
+        # The first successful build connects the display rules' per-viewer
+        # watcher, which stays for the life of the viewer and is connected once,
+        # so the resting state is measured with it in.
+        first = ND2ReaderWidget(viewer)
+        qtbot.addWidget(first)
+        first.close()
         before = _viewer_listener_counts(viewer)
         held: list = []
 

@@ -16,7 +16,7 @@ import pytest
 from napari.layers import Image
 from napari.components import ViewerModel
 
-from napari_nd2._registry import (
+from napari_nd2_loader._registry import (
     METADATA_KEY,
     LayerRecord,
     LoadRegistry,
@@ -197,7 +197,7 @@ class TestLoadIds:
     def test_they_do_not_collide_across_a_module_reload(self) -> None:
         import importlib
 
-        import napari_nd2._registry as module
+        import napari_nd2_loader._registry as module
 
         first = {new_load_id() for _ in range(50)}
         try:
@@ -224,6 +224,8 @@ class TestLoadIds:
             "channel_index": 2,
             "coordinate_mode": "physical",
             "channel_name": "GFP",
+            "blending": "",
+            "colormap": "",
         }
 
 
@@ -236,8 +238,8 @@ class TestTheWidgetDecidesOwnershipByIdentity:
     """
 
     def _loaded(self, qtbot, monkeypatch):
-        import napari_nd2._widget as widget_module
-        from napari_nd2._widget import ND2ReaderWidget
+        import napari_nd2_loader._widget as widget_module
+        from napari_nd2_loader._widget import ND2ReaderWidget
 
         from ._fakes import make_nd2_class, patch_nd2_file
 
@@ -285,7 +287,8 @@ class TestTheWidgetDecidesOwnershipByIdentity:
         copy.scale = (3.0, 3.0)
         viewer.layers.selection.select_only(viewer.layers[0])
 
-        widget._apply_scale_to_group(physical=True)
+        widget._units_physical_radio.setChecked(True)
+        widget._update_into_napari()
 
         assert tuple(copy.scale) == (3.0, 3.0), "a duplicate was rescaled with the group"
 
@@ -337,7 +340,7 @@ class TestTheWidgetDecidesOwnershipByIdentity:
         # By channel, not by list index: the list is ordered so channel 0 sits on
         # top, which puts it LAST in viewer.layers.
         record = next(r for r in records if r["channel_index"] == 1)
-        from napari_nd2._core import absolute_path
+        from napari_nd2_loader._core import absolute_path
 
         assert record["source_path"] == absolute_path("/data/sample.nd2"), "the path set_path stored, on any platform"
         assert record["position_index"] == 0

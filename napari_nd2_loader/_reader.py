@@ -5,7 +5,7 @@ the pixels arrive:
 
     import napari
     viewer = napari.Viewer()
-    layers = viewer.open("stack.nd2", plugin="napari-nd2")
+    layers = viewer.open("stack.nd2", plugin="napari-nd2-loader")
 
 Note the explicit plugin. ``ViewerModel.open`` declares ``plugin='napari'`` as
 its default on napari 0.7.0, and that raises ValueError before any plugin is
@@ -36,7 +36,7 @@ import weakref
 from typing import Any, NamedTuple
 from pathlib import Path
 from contextvars import ContextVar
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import numpy as np
 
@@ -55,9 +55,15 @@ from ._core import (
     channel_labels,
     check_unchanged,
     read_file_facts,
+    display_defaults,
     resolve_strategy,
+    channel_colormaps,
+    raw_position_name,
     _describe_file_error,
+    sampled_contrast_limits,
     split_positions_channels,
+    layer_acquisition_metadata,
+    sampled_position_contrast_limits,
     _blank_channel_indices_from_names,
 )
 from ._registry import METADATA_KEY, LayerRecord, new_load_id
@@ -158,14 +164,14 @@ def reader_function(path: PathOrPaths) -> list[LayerData]:
         # telling them to let go of a key they never pressed is not an
         # instruction they can act on.
         raise ValueError(
-            f"napari-nd2 does not combine several ND2 files into one dataset "
+            f"napari-nd2-loader does not combine several ND2 files into one dataset "
             f"({len(paths)} given: {names}{more}). Open them separately and each becomes "
             "its own set of layers."
         )
 
     target = _as_path(paths[0]) if paths else None
     if not target:
-        raise ValueError(f"napari-nd2 cannot read {paths[0]!r}: it is not a filesystem path.")
+        raise ValueError(f"napari-nd2-loader cannot read {paths[0]!r}: it is not a filesystem path.")
     return _read_one(target)
 
 
@@ -213,22 +219,51 @@ def _read_one(target: str) -> list[LayerData]:
         blanks = set()
 
     # Resolved for what will actually be loaded, which is now known.
-    strategy = resolve_strategy(facts, positions=1, channels=max(1, all_channels - len(blanks)))
-    arrays = _arrays_for_first_position(target, facts, lazy=strategy.mode == "lazy")
+    wanted_preview = [index for index in range(all_channels) if index not in blanks]
+    strategy = resolve_strategy(facts, positions=1, channels=max(1, len(wanted_preview)))
+    contrast_by_channel: dict[int, tuple[float, float] | None] = {}
+    arrays = _arrays_for_first_position(
+        target,
+        facts,
+        lazy=strategy.mode == "lazy",
+        channels=wanted_preview,
+        contrast_out=contrast_by_channel,
+    )
 
     load_id = new_load_id()
-    wanted = [index for index in range(len(arrays)) if index not in blanks]
+    wanted = [index for index in range(len(arrays)) if index not in blanks and arrays[index] is not None]
     if not wanted:
         # Reached when the array count and `sizes["C"]` disagree: three channels
         # declared, two arrays returned, both named Blank. No real nd2 does that,
         # because both numbers come from the same handle, and loading nothing is
         # never the answer. It cannot rescue an empty `arrays`, where `_validate`
         # raises "contains no readable image data" instead.
-        wanted = list(range(len(arrays)))
+        if any(entry is None for entry in arrays) or (strategy.mode == "lazy" and not contrast_by_channel):
+            contrast_by_channel.clear()
+            arrays = _arrays_for_first_position(
+                target,
+                facts,
+                lazy=strategy.mode == "lazy",
+                channels=None,
+                contrast_out=contrast_by_channel,
+            )
+        wanted = [index for index in range(len(arrays)) if arrays[index] is not None]
         blanks = set()
+    # Colours from the file's WHOLE channel set, so a channel is shown the same
+    # whether it arrived by drop, Load or Update. The base of the composite is
+    # the layer that lands at the bottom: napari appends these in order, so that
+    # is the first one, and the reversal at the seal re-derives it.
+    colormaps = channel_colormaps(facts.channel_names, facts.channel_emission_nm, facts.channel_colors)
     tuples: list[LayerData] = []
     for channel_index in wanted:
-        tuples.append(_layer_tuple(facts, arrays[channel_index], channel_index, load_id))
+        shown = display_defaults(colormaps, channel_index, base=channel_index == wanted[0], rgb=rgb_ready(facts))
+        if channel_index in contrast_by_channel:
+            contrast = contrast_by_channel[channel_index]
+        else:
+            contrast = sampled_contrast_limits(arrays[channel_index], facts.array_axes, rgb=rgb_ready(facts))
+        tuples.append(
+            _layer_tuple(facts, arrays[channel_index], channel_index, load_id, shown=shown, contrast_limits=contrast)
+        )
     if blanks:
         skipped = ", ".join(
             f"C{index} '{facts.channel_names[index]}'"
@@ -237,7 +272,7 @@ def _read_one(target: str) -> list[LayerData]:
             for index in sorted(blanks)
         )
         logger.info(
-            "napari-nd2 loaded %d of %d channels of %s. The default left out %s, whose whole name is "
+            "napari-nd2-loader loaded %d of %d channels of %s. The default left out %s, whose whole name is "
             "blank or black compared without case, or which the file did not name. It reads names "
             "and never pixels. Tick them in the ND2 Loader panel and press Update to load them.",
             len(wanted),
@@ -267,65 +302,174 @@ def _read_one(target: str) -> list[LayerData]:
                 data_objects=[entry[0] for entry in tuples],
             )
         )
-    logger.debug("napari-nd2 read %s as %d layer(s), %s", target, len(tuples), strategy.mode)
+    logger.debug("napari-nd2-loader read %s as %d layer(s), %s", target, len(tuples), strategy.mode)
     return tuples
 
 
-def _arrays_for_first_position(target: str, facts: FileFacts, *, lazy: bool) -> list:
-    """The per-channel arrays of P index 0.
+def _materialize_channels(p0, p0_axes: list[str], selected: list[int]) -> dict[int, np.ndarray]:
+    """Compute ONLY the selected channels of P=0 into pre-allocated arrays.
 
-    The file is opened under a context manager and closed on every path, because
-    napari closes nothing a reader opened and a leaked handle blocks deleting or
-    overwriting the file on Windows.
+    Streams one dask block at a time synchronously with the file handle already
+    closed, so each ND2 frame of P=0 is decoded once (never once per channel),
+    unwanted channels are discarded per frame, and macOS/Linux mmap pages do
+    not accumulate in process RSS. Peak memory stays close to the final output
+    arrays alone.
+    """
+    import dask.array as da
 
-    Lazy arrays outlive that block on purpose. nd2's ``to_dask`` result reopens
-    the file per chunk, which is what makes a lazy layer work at all, and it
-    survives the close.
+    c_axis = p0_axes.index("C") if "C" in p0_axes else None
+    if not isinstance(p0, da.Array):
+        if c_axis is None:
+            return {0: np.ascontiguousarray(np.asarray(p0))}
+        return {c: np.ascontiguousarray(np.asarray(p0[(slice(None),) * c_axis + (c,)])) for c in selected}
 
-    Checked against the stamp on both sides of the open, exactly as
-    ``read_file_facts`` is. Before, because the facts above were read from a file
-    that may since have been replaced. After, because the file can be swapped
-    while it is open: a check that only runs beforehand says nothing about the
-    file that was actually read. The eager branch gets a third check immediately
-    before the read itself, because that one materialises pixels and is the step
-    that cannot be taken back.
+    layer_shape = tuple(int(p0.shape[i]) for i in range(p0.ndim) if i != c_axis)
+    targets = selected if c_axis is not None else [0]
+    outputs = {c: np.empty(layer_shape, dtype=p0.dtype) for c in targets}
+
+    axis_slices: list[list[tuple[int, int]]] = []
+    for dim_chunks in p0.chunks:
+        pos = 0
+        spans: list[tuple[int, int]] = []
+        for size in dim_chunks:
+            spans.append((pos, pos + int(size)))
+            pos += int(size)
+        axis_slices.append(spans)
+
+    for block_idx in np.ndindex(*p0.numblocks):
+        if c_axis is not None:
+            c_start, c_stop = axis_slices[c_axis][block_idx[c_axis]]
+            hits = [c for c in targets if c_start <= c < c_stop]
+            if not hits:
+                continue
+        block = np.asarray(p0.blocks[block_idx].compute(scheduler="synchronous"))
+        dst_slice = tuple(slice(*axis_slices[i][block_idx[i]]) for i in range(p0.ndim) if i != c_axis)
+        if c_axis is None:
+            outputs[0][dst_slice] = block
+        else:
+            for c in hits:
+                src_slice = (slice(None),) * c_axis + (c - c_start,)
+                outputs[c][dst_slice] = block[src_slice]
+        del block
+
+    return outputs
+
+
+def _arrays_for_first_position(
+    target: str,
+    facts: FileFacts,
+    *,
+    lazy: bool,
+    channels: Sequence[int] | None = None,
+    contrast_out: dict[int, tuple[float, float] | None] | None = None,
+) -> list:
+    """The per-channel arrays of P index 0 (only ``channels`` materialised when eager).
+
+    Both lazy and eager paths open through ``to_dask(**LAZY_KWARGS)`` rather
+    than ``handle.asarray()``, so a multi-position file never reads positions
+    beyond P=0 and never allocates unselected or blank channels. If ``to_dask``
+    cannot open the file, this refuses with ``LazyUnavailableError`` instead of
+    falling back to a whole-file read: the reader has no viewer dialog to ask
+    about memory, and the ND2 Loader panel can.
+
+    The file is opened under a context manager and closed on every path before
+    any eager block is materialised, so leaked handles never block Windows and
+    mmap pages from one frame are released before the next frame is read.
+
+    Checked against the stamp before opening, before acquiring the dask graph,
+    after closing, per block via ``guard_blocks``, and after eager streaming.
 
     Raises:
         SourceChangedError: the file was replaced since it was described.
+        LazyUnavailableError: the file cannot be opened via ``to_dask``.
     """
     import nd2
 
     check_unchanged(target, facts.stamp, when="the pixels were read")
     try:
         with nd2.ND2File(target) as handle:
-            if lazy:
-                source = guard_blocks(handle.to_dask(**LAZY_KWARGS), target, facts.stamp)
-            else:
-                check_unchanged(target, facts.stamp, when="the whole file was read into memory")
-                source = np.asarray(handle.asarray())
-            by_position, _ = split_positions_channels(source, facts.axes)
+            if not lazy:
+                check_unchanged(target, facts.stamp, when="the pixels were read into memory")
+            try:
+                raw = handle.to_dask(**LAZY_KWARGS)
+                source = guard_blocks(raw, target, facts.stamp)
+            except SourceChangedError:
+                raise
+            except Exception as exc:
+                raise LazyUnavailableError(
+                    f"'{Path(target).name}' could not be opened as a virtual stack: {exc}. "
+                    "Reading it into memory would load the whole file, which this plugin does not "
+                    "decide for you. Open it through the ND2 Loader panel to choose."
+                ) from exc
         check_unchanged(target, facts.stamp, when="the file was closed again")
+    except (SourceChangedError, LazyUnavailableError):
+        raise
+    except Exception as exc:
+        raise OSError(_describe_file_error(target, exc)) from exc
+
+    axes = list(facts.axes)
+    if "P" in axes:
+        p_idx = axes.index("P")
+        if source.shape[p_idx] == 0:
+            return []
+        p0 = source[(slice(None),) * p_idx + (0,)]
+        p0_axes = axes[:p_idx] + axes[p_idx + 1 :]
+    else:
+        p0 = source
+        p0_axes = axes
+
+    c_count = int(p0.shape[p0_axes.index("C")]) if "C" in p0_axes else 1
+    selected = list(range(c_count)) if channels is None else [int(c) for c in channels if 0 <= int(c) < c_count]
+
+    if lazy:
+        if contrast_out is not None and selected:
+            contrast_out.update(sampled_position_contrast_limits(p0, p0_axes, selected, rgb=rgb_ready(facts)))
+        by_position, _ = split_positions_channels(p0, p0_axes)
+        return by_position.get(0, [])
+
+    if not selected:
+        return [None] * c_count
+
+    try:
+        materialised = _materialize_channels(p0, p0_axes, selected)
+        check_unchanged(target, facts.stamp, when="the pixels were read into memory")
     except SourceChangedError:
         raise
     except Exception as exc:
-        if lazy:
-            raise LazyUnavailableError(
-                f"'{Path(target).name}' could not be opened as a Dask array: {exc}. "
-                "Reading it eagerly would load the whole file, which is not a decision this "
-                "reader makes for you. Open it through the ND2 Loader widget to choose."
-            ) from exc
         raise OSError(_describe_file_error(target, exc)) from exc
 
-    first = min(by_position) if by_position else 0
-    return by_position.get(first, [])
+    if contrast_out is not None:
+        layer_arr_axes = [ax for ax in p0_axes if ax != "C"]
+        colour = rgb_ready(facts)
+        for index, arr in materialised.items():
+            contrast_out[index] = sampled_contrast_limits(arr, layer_arr_axes, rgb=colour)
+
+    return [materialised.get(index) for index in range(c_count)]
 
 
-def _layer_tuple(facts: FileFacts, array, channel_index: int, load_id: str) -> LayerData:
-    """One LayerData tuple, in pixel coordinates."""
+def _layer_tuple(
+    facts: FileFacts,
+    array,
+    channel_index: int,
+    load_id: str,
+    shown: dict | None = None,
+    contrast_limits: tuple[float, float] | None = None,
+) -> LayerData:
+    """One LayerData tuple, in pixel coordinates.
+
+    ``shown`` is the blending and colormap from ``display_defaults``; both go
+    into the layer and into its record, so the base can be re-derived later
+    without touching a value somebody changed by hand.
+    """
     colour = rgb_ready(facts)
+    shown = dict(shown or {})
     layer_axes = facts.layer_axes
     names = list(facts.channel_names)
+    pos0_label = facts.position_names[0] if facts.position_names else "pos0"
+    pos0_raw = raw_position_name(0, pos0_label)
     name_parts = [Path(facts.path).stem]
+    if pos0_raw:
+        name_parts.append(pos0_label)
     if "C" in facts.axes:
         # Decided by the FULL source channel list, so which channels this read
         # happens to be loading does not change what any of them is called. An
@@ -341,19 +485,26 @@ def _layer_tuple(facts: FileFacts, array, channel_index: int, load_id: str) -> L
         channel_index=channel_index,
         coordinate_mode="pixel",
         channel_name=str(names[channel_index]) if channel_index < len(names) else "",
+        blending=str(shown.get("blending", "")),
+        colormap=str(shown.get("colormap", "")),
+        position_name=pos0_raw,
+        acquisition=layer_acquisition_metadata(facts.channel_acquisition, channel_index, facts.text_info),
     ).as_dict()
     # physical_scale carries what the file measured, so the widget can switch to
     # microns later without reopening anything. The applied scale stays 1, which
     # is what "pixel coordinates" means and what labels drawn on the layer expect.
     physical = tuple(_scaled_voxel(facts.voxel_um.get(ax), 1.0) if ax in {"Z", "Y", "X"} else None for ax in layer_axes)
 
-    meta = {
+    meta: dict[str, Any] = {
         "name": "_".join(name_parts),
         "scale": (1.0,) * len(layer_axes),
         "axis_labels": tuple(layer_axes),
         "rgb": colour,
         "metadata": {METADATA_KEY: record, "physical_scale": physical},
+        **shown,
     }
+    if contrast_limits is not None and not colour:
+        meta["contrast_limits"] = contrast_limits
     return (array, meta, "image")
 
 
@@ -372,16 +523,20 @@ def _validate(tuples: list[LayerData], facts: FileFacts) -> None:
         raise OSError(f"'{Path(facts.path).name}' contains no readable image data.")
     for index, entry in enumerate(tuples):
         if not (isinstance(entry, tuple) and len(entry) == 3):
-            raise OSError(f"napari-nd2 built a malformed layer at position {index} for '{Path(facts.path).name}'.")
+            raise OSError(
+                f"napari-nd2-loader built a malformed layer at position {index} for '{Path(facts.path).name}'."
+            )
         data, meta, kind = entry
         if kind != "image" or not isinstance(meta, dict):
-            raise OSError(f"napari-nd2 built a malformed layer at position {index} for '{Path(facts.path).name}'.")
+            raise OSError(
+                f"napari-nd2-loader built a malformed layer at position {index} for '{Path(facts.path).name}'."
+            )
         if getattr(data, "ndim", None) is None:
-            raise OSError(f"napari-nd2 built layer {index} with no array for '{Path(facts.path).name}'.")
+            raise OSError(f"napari-nd2-loader built layer {index} with no array for '{Path(facts.path).name}'.")
         expected = len(meta["axis_labels"]) + (1 if meta["rgb"] else 0)
         if int(data.ndim) != expected:
             raise OSError(
-                f"napari-nd2 built layer {index} with {data.ndim} dimensions against "
+                f"napari-nd2-loader built layer {index} with {data.ndim} dimensions against "
                 f"{len(meta['axis_labels'])} axis labels for '{Path(facts.path).name}'."
             )
 
@@ -402,7 +557,7 @@ class ReadResult(NamedTuple):
 #: rather than a module dictionary: it is set for the duration of one call and
 #: cannot outlive it, so a script or a headless npe2 run leaves nothing behind,
 #: and it is per thread and per task rather than shared.
-_collector: ContextVar[list[ReadResult] | None] = ContextVar("napari_nd2_reads", default=None)
+_collector: ContextVar[list[ReadResult] | None] = ContextVar("napari_nd2_loader_reads", default=None)
 
 
 def _capture_viewer():
@@ -458,6 +613,12 @@ def _open_tickets(viewer, collected: list[ReadResult]) -> None:
         # that abandoned everything on the viewer would disown a second load
         # opened later and still legitimately pending.
         arm_timeout(viewer, [result.load_id for result in collected])
+        # napari inserts these one by one and re-tiles a gallery on every
+        # insert, so the plugin's gallery goes off until the seal settles the
+        # list. On the GUI thread only, which the check above has settled.
+        from ._display import before_batch
+
+        before_batch(viewer)
     except Exception as exc:
         _suppressed("hand this load to the dock-widget bridge", exc)
 

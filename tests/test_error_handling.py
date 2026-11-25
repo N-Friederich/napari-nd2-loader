@@ -11,10 +11,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-import napari_nd2._widget as widget_module
-from napari_nd2._core import stamp_file
-from napari_nd2._reader import reader_function
-from napari_nd2._widget import ND2ReaderWidget
+import napari_nd2_loader._widget as widget_module
+from napari_nd2_loader._core import stamp_file
+from napari_nd2_loader._reader import reader_function
+from napari_nd2_loader._widget import ND2ReaderWidget
 
 from ._fakes import FakeViewer, patch_nd2_file
 
@@ -143,13 +143,13 @@ def test_legacy_file_error_names_the_extra_to_install(exc, expects_legacy_hint) 
     longer carries ``name``. Both shapes have to be recognised, and an ordinary
     unreadable file must not pick the hint up.
     """
-    from napari_nd2._widget import _describe_file_error
+    from napari_nd2_loader._widget import _describe_file_error
 
     message = _describe_file_error("/data/old.nd2", exc)
 
     assert "old.nd2" in message
     if expects_legacy_hint:
-        assert "napari-nd2[legacy]" in message
+        assert "napari-nd2-loader[legacy]" in message
         assert "legacy" in message.lower()
     else:
         assert "legacy" not in message.lower()
@@ -192,7 +192,7 @@ def test_browsing_a_legacy_file_warns_before_load(
 
     if expects_note:
         assert notes, "a legacy file with no decoder must say so on browse"
-        assert "napari-nd2[legacy]" in notes[0]
+        assert "napari-nd2-loader[legacy]" in notes[0]
     else:
         assert notes == []
     # The metadata itself still has to arrive -- the warning is not a refusal.
@@ -263,7 +263,7 @@ def test_a_lazy_request_that_cannot_go_lazy_asks_before_spending_the_memory(
     else:
         assert len(notes) == 1, notes
         assert note in notes[0]
-    assert "cannot be read lazily" in widget._strategy_label.text()
+    assert "cannot be opened as a virtual stack" in widget._strategy_label.text()
 
 
 def test_the_strategy_line_stops_offering_a_lazy_load_that_cannot_happen(qtbot, monkeypatch) -> None:
@@ -283,8 +283,8 @@ def test_the_strategy_line_stops_offering_a_lazy_load_that_cannot_happen(qtbot, 
     strategy = widget.resolve_strategy()
     assert strategy.mode == "eager"
     assert "cannot be memory-mapped" in strategy.lazy_failure
-    assert "cannot be read lazily" in strategy.reason
-    assert "cannot be read lazily" in widget._strategy_label.text()
+    assert "cannot be opened as a virtual stack" in strategy.reason
+    assert "cannot be opened as a virtual stack" in widget._strategy_label.text()
 
     # Browsing to a file that can be read lazily clears the previous file's failure.
     data = np.zeros((4, 8, 6), dtype=np.uint16)
@@ -397,5 +397,5 @@ def test_a_decode_failure_during_load_is_reported_not_raised(qtbot, monkeypatch)
 
     assert viewer.layers == [], "nothing may be added when the frames cannot be decoded"
     assert notes, "the failure must be reported"
-    assert "napari-nd2[legacy]" in notes[-1]
+    assert "napari-nd2-loader[legacy]" in notes[-1]
     assert "old.nd2" in notes[-1]

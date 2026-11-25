@@ -7,8 +7,8 @@ acquisition software I do not have are exactly what the test suite is missing.
 ## Development install
 
 ```bash
-git clone https://github.com/N-Friederich/napari-nd2.git
-cd napari-nd2
+git clone https://github.com/N-Friederich/napari-nd2-loader.git
+cd napari-nd2-loader
 pip install -e ".[testing]"
 ```
 
@@ -25,13 +25,13 @@ pip install -e ".[testing,legacy]"
 pytest
 ```
 
-The suite is offscreen-safe and takes a few seconds.
+The suite is offscreen-safe and runs in about a minute.
 
-Coverage is not on by default. Only one CI cell measures it, and the other seven
-run exactly the command above, so the two match. Ask for it when you want it:
+Coverage is not on by default. Only one CI test cell measures it, and the other
+eleven run exactly the command above, so the two match. Ask for it when you want it:
 
 ```bash
-pytest --cov=napari_nd2 --cov-report=term-missing
+pytest --cov=napari_nd2_loader --cov-report=term-missing
 ```
 
 That is the form that enforces the 92% floor, and the number to quote when a
@@ -84,8 +84,8 @@ what the napari bundle ships.
 
 ## Linting
 
-The lint job runs `pre-commit run --all-files` and nothing else, so that is the
-command to run before pushing:
+The lint job runs `pre-commit run --all-files` and `npe2 validate napari-nd2-loader`,
+so run `pre-commit` before pushing:
 
 ```bash
 pre-commit install
@@ -110,7 +110,7 @@ and pass on the rerun. Commit what they changed.
 
 ## Before opening a pull request
 
-- `pytest` passes, and `pytest --cov=napari_nd2 --cov-report=term-missing`
+- `pytest` passes, and `pytest --cov=napari_nd2_loader --cov-report=term-missing`
   shows coverage has not dropped.
 - `pre-commit run --all-files` passes, with nothing left modified.
 - A behaviour change comes with a test that fails without it.

@@ -16,9 +16,9 @@ import numpy as np
 import pytest
 from napari.components import ViewerModel
 
-import napari_nd2._widget as widget_module
-from napari_nd2 import _settings
-from napari_nd2._widget import ND2ReaderWidget
+import napari_nd2_loader._widget as widget_module
+from napari_nd2_loader import _settings
+from napari_nd2_loader._widget import ND2ReaderWidget
 
 from ._fakes import FakeViewer, make_nd2_class, patch_nd2_file
 
@@ -99,7 +99,8 @@ def test_a_timelapse_can_still_be_flipped_to_microns(qtbot, monkeypatch) -> None
     notes: list[str] = []
     widget._notify = notes.append
 
-    widget._apply_scale_to_group(physical=True)
+    widget._units_physical_radio.setChecked(True)
+    widget._update_into_napari()
 
     assert tuple(layer.scale) == (1.0, 2.0, 0.5, 0.5)
     assert not any("calibration" in n.lower() for n in notes), notes
@@ -116,8 +117,10 @@ def test_a_genuinely_uncalibrated_spatial_axis_still_refuses(qtbot, monkeypatch)
     notes: list[str] = []
     widget._notify = notes.append
 
-    widget._apply_scale_to_group(physical=True)
+    widget._units_physical_radio.setChecked(True)
+    widget._update_into_napari()
 
     assert tuple(layer.scale) == (1.0, 1.0, 1.0, 1.0), "an unmeasured Z must still block the flip"
     assert any("calibration" in n.lower() for n in notes), notes
-    assert "Z" in notes[-1] and "T" not in notes[-1].split("(")[-1]
+    missing_axes = notes[-1].split("(")[-1].split(")")[0]
+    assert "Z" in missing_axes and "T" not in missing_axes

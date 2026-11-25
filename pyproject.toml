@@ -6,15 +6,15 @@ requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "napari-nd2"
+name = "napari-nd2-loader"
 version = "0.1.0"
 description = "Read Nikon ND2 files in napari, choosing channels, positions and memory strategy before loading"
-# The README's images are absolute raw.githubusercontent URLs pinned to the
-# commit that made them, because napari-hub renders this file with no
-# repository behind it. scripts/pin_readme_assets.py re-points them at the
-# release tag at build time, so a release's description page keeps showing the
-# images that release shipped with. Never point them at a branch: that pins
-# every past release to whatever main looks like later.
+# The committed README uses repository-relative paths so github.com renders
+# them even while private. scripts/pin_readme_assets.py rewrites images to
+# tag-pinned raw.githubusercontent.com URLs and doc links to tag-pinned blob
+# URLs at build time, so a release's PyPI page keeps showing the images and docs
+# that release shipped with. Never point them at a branch: that pins every past
+# release to whatever main looks like later.
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
@@ -41,6 +41,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
     "Topic :: Scientific/Engineering :: Image Processing",
     "Topic :: Scientific/Engineering :: Visualization",
@@ -55,8 +56,8 @@ classifiers = [
 # dependencies!" -- and endorses qtpy instead:
 # https://napari.org/stable/plugins/building_a_plugin/best_practices.html
 # That page says nothing either way about declaring `napari` itself, so the
-# reason it is listed is this repo's own: _widget.py and _viewer_hooks.py import
-# napari at module scope at runtime, not merely for type annotations.
+# reason it is listed is this repo's own: _widget.py imports napari at module
+# scope at runtime, not merely for type annotations.
 # Each floor below is one that something already enforces at install time; they
 # are written out so the constraint is visible rather than inherited silently.
 dependencies = [
@@ -80,11 +81,11 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/N-Friederich/napari-nd2"
-"Source Code" = "https://github.com/N-Friederich/napari-nd2"
-"Bug Tracker" = "https://github.com/N-Friederich/napari-nd2/issues"
-"User Support" = "https://github.com/N-Friederich/napari-nd2/issues"
-Changelog = "https://github.com/N-Friederich/napari-nd2/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/N-Friederich/napari-nd2-loader"
+"Source Code" = "https://github.com/N-Friederich/napari-nd2-loader"
+"Bug Tracker" = "https://github.com/N-Friederich/napari-nd2-loader/issues"
+"User Support" = "https://github.com/N-Friederich/napari-nd2-loader/issues"
+Changelog = "https://github.com/N-Friederich/napari-nd2-loader/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 # Files written by the JPEG2000-era acquisition software need imagecodecs to
@@ -105,17 +106,17 @@ testing = [
 ]
 
 [project.entry-points."napari.manifest"]
-napari-nd2 = "napari_nd2:napari.yaml"
+napari-nd2-loader = "napari_nd2_loader:napari.yaml"
 
 [tool.setuptools]
 include-package-data = true
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["napari_nd2*"]
+include = ["napari_nd2_loader*"]
 
 [tool.setuptools.package-data]
-napari_nd2 = ["napari.yaml"]
+napari_nd2_loader = ["napari.yaml"]
 
 [tool.check-manifest]
 # docs/ is pruned from the sdist on purpose -- see the comment in MANIFEST.in.
@@ -134,14 +135,14 @@ ignore = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# importlib, so a run always imports the *installed* napari_nd2 rather than a
+# importlib, so a run always imports the *installed* napari_nd2_loader rather than a
 # directory that happens to sit beside the tests. CI installs the built wheel
 # and runs from outside the checkout; this is here so a local run resolves
 # imports the same way instead of only behaving on the runner.
 #
-# Coverage is deliberately not in addopts. Only one CI cell measures coverage,
-# and `pytest` on the other seven should be exactly that. Locally, ask for it:
-#     pytest --cov=napari_nd2 --cov-report=term-missing
+# Coverage is deliberately not in addopts. Only one CI test cell measures
+# coverage, and `pytest` on the other eleven should be exactly that. Locally, ask for it:
+#     pytest --cov=napari_nd2_loader --cov-report=term-missing
 addopts = "--import-mode=importlib"
 filterwarnings = [
     # psygnal raises during garbage collection of a napari 0.7.x ViewerModel;
@@ -157,9 +158,9 @@ branch = true
 # directory, and the suite runs from outside the checkout against the installed
 # wheel, where no such directory exists. A package name is resolved by import,
 # so it finds the copy actually under test -- and it is also what makes the XML
-# report name the repository root as <source> with `napari_nd2/...` filenames,
+# report name the repository root as <source> with `napari_nd2_loader/...` filenames,
 # which is the form Codecov can line up against a diff.
-source_pkgs = ["napari_nd2"]
+source_pkgs = ["napari_nd2_loader"]
 # The suite runs against the installed wheel, so the data comes back with
 # site-packages paths. parallel writes one file per run and defers the naming
 # until `coverage combine`, which is the step that applies [tool.coverage.paths]
@@ -169,8 +170,8 @@ parallel = true
 
 [tool.coverage.paths]
 # First entry wins as the canonical name, so both the checkout and the installed
-# copy are reported as `napari_nd2/...`, relative to the repository root.
-source = ["napari_nd2/", "*/site-packages/napari_nd2/"]
+# copy are reported as `napari_nd2_loader/...`, relative to the repository root.
+source = ["napari_nd2_loader/", "*/site-packages/napari_nd2_loader/"]
 
 [tool.coverage.report]
 # Two points below the achieved 94%, so an unrelated change does not fail the
@@ -209,7 +210,7 @@ select = [
 # The widget's user-facing strings use real typography -- "0.046 × 0.046 µm",
 # not "0.046 x 0.046 um". RUF001 flags those characters as confusable, which is
 # the right default for identifiers and the wrong one for display text.
-"napari_nd2/_widget.py" = ["RUF001"]
+"napari_nd2_loader/_widget.py" = ["RUF001"]
 # Tests do not need module/class/function docstrings, and their stand-ins for
 # napari and nd2 must keep the real signatures whether or not every parameter is
 # read -- which is exactly what ARG flags.

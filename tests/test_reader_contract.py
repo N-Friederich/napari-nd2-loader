@@ -21,13 +21,13 @@ import numpy as np
 import pytest
 from napari.components import ViewerModel
 
-from napari_nd2 import LazyUnavailableError, get_reader
-from napari_nd2 import _reader as reader_module
-from napari_nd2._core import read_file_facts
-from napari_nd2._reader import reader_function
-from napari_nd2._registry import METADATA_KEY
+from napari_nd2_loader import LazyUnavailableError, get_reader
+from napari_nd2_loader import _reader as reader_module
+from napari_nd2_loader._core import read_file_facts
+from napari_nd2_loader._reader import reader_function
+from napari_nd2_loader._registry import METADATA_KEY
 
-SAMPLE = Path(__file__).resolve().parent.parent / ".data" / "napari-nd2" / "header_test1.nd2"
+SAMPLE = Path(__file__).resolve().parent.parent / ".data" / "napari-nd2-loader" / "header_test1.nd2"
 
 needs_sample = pytest.mark.skipif(
     not SAMPLE.exists(),
@@ -134,7 +134,7 @@ class TestWhatOneFileBecomes:
         # Source order. What the reader RETURNS is the plugin's public shape and
         # is not bent to fix a display. The layer list is turned the right way up
         # afterwards, by the bridge, on the layers themselves. See
-        # napari_nd2._files.reverse_in_place.
+        # napari_nd2_loader._files.reverse_in_place.
         assert [r["channel_index"] for r in records] == [0, 1]
         assert all(r["position_index"] == 0 for r in records)
 
@@ -143,7 +143,7 @@ class TestWhatOneFileBecomes:
 class TestThroughNapari:
     def test_open_adds_the_layers(self) -> None:
         viewer = ViewerModel()
-        added = viewer.open(str(SAMPLE), plugin="napari-nd2")
+        added = viewer.open(str(SAMPLE), plugin="napari-nd2-loader")
 
         assert len(added) == 2
         assert len(viewer.layers) == 2
@@ -157,7 +157,7 @@ class TestThroughNapari:
         """napari calls the reader once per file, and each call is a load of its own."""
         first, second = two_files
         viewer = ViewerModel()
-        viewer.open([first, second], stack=False, plugin="napari-nd2")
+        viewer.open([first, second], stack=False, plugin="napari-nd2-loader")
 
         assert len(viewer.layers) == 4
         # viewer.layers in the order the readers yielded, each file's channels in
@@ -181,7 +181,7 @@ class TestThroughNapari:
         viewer = ViewerModel()
 
         with pytest.raises(ValueError, match=r"does not combine.*Open them separately"):
-            viewer.open([first, second], stack=True, plugin="napari-nd2")
+            viewer.open([first, second], stack=True, plugin="napari-nd2-loader")
 
         assert list(viewer.layers) == []
 
@@ -217,9 +217,9 @@ class TestFailureIsLoudAndClean:
 
     def test_the_lazy_failure_exception_is_public_and_documented(self) -> None:
         """A user sees this one, so it is exported and it explains itself."""
-        import napari_nd2
+        import napari_nd2_loader
 
-        assert napari_nd2.LazyUnavailableError is LazyUnavailableError
+        assert napari_nd2_loader.LazyUnavailableError is LazyUnavailableError
         assert issubclass(LazyUnavailableError, RuntimeError)
         assert LazyUnavailableError.__doc__ and "lazily" in LazyUnavailableError.__doc__
 
@@ -229,7 +229,7 @@ class TestTheBatchIsValidatedBeforeAnyOfItIsReturned:
     """napari does not roll back a partially inserted batch."""
 
     def test_a_malformed_tuple_stops_the_whole_batch(self, monkeypatch) -> None:
-        import napari_nd2._reader as reader_module
+        import napari_nd2_loader._reader as reader_module
 
         real = reader_module._layer_tuple
         calls = {"n": 0}
@@ -254,7 +254,7 @@ class TestTheReaderIsQtFree:
         import sys
         import subprocess
 
-        code = "import sys; import napari_nd2._reader as r; print('qtpy' in sys.modules, 'PyQt6' in sys.modules)"
+        code = "import sys; import napari_nd2_loader._reader as r; print('qtpy' in sys.modules, 'PyQt6' in sys.modules)"
         out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={**os.environ})
         assert out.stdout.strip() == "False False", out.stdout + out.stderr
 
@@ -484,7 +484,7 @@ class TestBlankChannelsAreNotLoaded:
 
     def test_the_snapshot_says_which_channels_were_loaded_and_which_were_not(self, monkeypatch) -> None:
         """The panel ticks from this, so the first Update finds no difference."""
-        from napari_nd2._reader import _collector
+        from napari_nd2_loader._reader import _collector
 
         self._with_channel_names(monkeypatch, ("Blank", "Jonas_DIC"))
         collected: list = []
@@ -499,7 +499,7 @@ class TestBlankChannelsAreNotLoaded:
 
     def test_the_memory_strategy_is_resolved_for_what_is_actually_loaded(self, monkeypatch) -> None:
         """Deciding it for eight channels and then loading four is the wrong sum."""
-        from napari_nd2._core import read_file_facts, resolve_strategy
+        from napari_nd2_loader._core import read_file_facts, resolve_strategy
 
         facts = read_file_facts(str(SAMPLE))
         one = resolve_strategy(facts, positions=1, channels=1, free_bytes=1 << 40)
@@ -520,8 +520,8 @@ class TestTheBridgePutsTheListTheRightWayUp:
 
     def _sealed(self, path=None):
         """A read whose ticket completes, which is what a drop does."""
-        from napari_nd2._core import read_file_facts
-        from napari_nd2._registry import tickets
+        from napari_nd2_loader._core import read_file_facts
+        from napari_nd2_loader._registry import tickets
 
         target = str(path or SAMPLE)
         facts = read_file_facts(target)
@@ -549,8 +549,8 @@ class TestTheBridgePutsTheListTheRightWayUp:
         assert self._channels_top_to_bottom(viewer) == [0, 1]
 
     def test_a_foreign_layer_keeps_its_exact_index(self) -> None:
-        from napari_nd2._core import read_file_facts
-        from napari_nd2._registry import tickets
+        from napari_nd2_loader._core import read_file_facts
+        from napari_nd2_loader._registry import tickets
 
         viewer = ViewerModel()
         below = viewer.add_image(np.zeros((4, 6), np.uint16), name="theirs below")
@@ -566,9 +566,9 @@ class TestTheBridgePutsTheListTheRightWayUp:
 
     def test_the_reorder_inserts_and_removes_nothing(self) -> None:
         """Slice assignment would, and the bridge listens on inserted."""
-        from napari_nd2._core import read_file_facts
-        from napari_nd2._files import reverse_in_place
-        from napari_nd2._registry import tickets
+        from napari_nd2_loader._core import read_file_facts
+        from napari_nd2_loader._files import reverse_in_place
+        from napari_nd2_loader._registry import tickets
 
         viewer = ViewerModel()
         facts = read_file_facts(str(SAMPLE))
@@ -594,7 +594,7 @@ class TestOnlyTheFirstPosition:
     """
 
     def test_the_split_is_by_axis_name_and_not_by_offset(self) -> None:
-        from napari_nd2._core import split_positions_channels
+        from napari_nd2_loader._core import split_positions_channels
 
         axes = ["P", "Z", "C", "Y", "X"]
         data = np.arange(3 * 2 * 4 * 5 * 6, dtype=np.uint16).reshape(3, 2, 4, 5, 6)
@@ -619,7 +619,7 @@ class TestOnlyTheFirstPosition:
         import sys
         import types
 
-        from napari_nd2 import _reader
+        from napari_nd2_loader import _reader
 
         data = np.arange(3 * 2 * 5 * 6, dtype=np.uint16).reshape(3, 2, 5, 6)
 
@@ -659,7 +659,7 @@ class TestChannelNamesTheFileMayCarry:
         patched = _patched_copy(tmp_path, "dupe.nd2", b'value="Jonas_DIC"', b'value="PSM_GFP"  ')
         viewer = ViewerModel()
 
-        viewer.open(str(patched), plugin="napari-nd2")
+        viewer.open(str(patched), plugin="napari-nd2-loader")
 
         names = [layer.name for layer in viewer.layers]
         assert names == ["dupe_PSM_GFP [C0]", "dupe_PSM_GFP [C1]"], names
@@ -732,7 +732,7 @@ class TestALazyFailureRaises:
 
         import nd2 as real_nd2
 
-        import napari_nd2._core as core
+        import napari_nd2_loader._core as core
 
         eager_calls: list[int] = []
 
@@ -768,7 +768,7 @@ class TestDiscoveryThroughNpe2:
 
         manager = PluginManager.instance()
         manager.discover()
-        return manager.get_manifest("napari-nd2")
+        return manager.get_manifest("napari-nd2-loader")
 
     def test_the_reader_is_registered_for_both_spellings(self) -> None:
         patterns = {
@@ -786,8 +786,8 @@ class TestDiscoveryThroughNpe2:
         from npe2.manifest.utils import import_python_name
 
         for command_id, expected in (
-            ("napari-nd2.get_reader", "napari_nd2:get_reader"),
-            ("napari-nd2.make_widget", "napari_nd2._widget:ND2DockWidget"),
+            ("napari-nd2-loader.get_reader", "napari_nd2_loader:get_reader"),
+            ("napari-nd2-loader.make_widget", "napari_nd2_loader._widget:ND2DockWidget"),
         ):
             command = next(c for c in self._manifest().contributions.commands if c.id == command_id)
             assert command.python_name == expected
@@ -819,7 +819,10 @@ class TestThePathOnTheRecord:
         real = tmp_path / "acquisition_2026_08_19_run7.nd2"
         shutil.copy(SAMPLE, real)
         link = tmp_path / "today.nd2"
-        link.symlink_to(real)
+        try:
+            link.symlink_to(real)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks are unavailable in this environment: {exc}")
 
         layers = reader_function(str(link))
 
@@ -827,3 +830,308 @@ class TestThePathOnTheRecord:
         assert all(name.startswith("today") for name in names), names
         recorded = layers[0][1]["metadata"][METADATA_KEY]["source_path"]
         assert Path(recorded).name == "today.nd2"
+
+
+class TestTheEagerReaderReadsOnlyFirstPositionAndWantedChannels:
+    """An eager drop must never read positions beyond P=0 or unselected channels."""
+
+    def test_eager_drop_reads_only_p0_frames_once_and_never_calls_asarray(self, monkeypatch) -> None:
+        import sys
+        import types
+
+        import dask.array as da
+
+        import napari_nd2_loader._core as core
+        import napari_nd2_loader._reader as reader_mod
+        from napari_nd2_loader._core import Strategy, FileFacts
+
+        # 4 positions x 5 Z-planes x 4 channels (2 blank, 2 fluorescent) x 6 x 8
+        truth = np.arange(4 * 5 * 4 * 6 * 8, dtype=np.uint16).reshape(4, 5, 4, 6, 8)
+        computed_blocks: list[tuple[int, ...]] = []
+        asarray_calls: list[int] = []
+
+        def read_block(block_id=None):
+            computed_blocks.append(tuple(block_id))
+            p, z = block_id[0], block_id[1]
+            if p != 0:
+                raise AssertionError(f"reader computed non-zero position block {block_id}")
+            return truth[p : p + 1, z : z + 1, :, :, :]
+
+        class MultiPosND2:
+            def __init__(self, _path):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def to_dask(self, **kwargs):
+                return da.map_blocks(
+                    read_block,
+                    chunks=((1,) * 4, (1,) * 5, (4,), (6,), (8,)),
+                    dtype=np.uint16,
+                )
+
+            def asarray(self, *args, **kwargs):
+                asarray_calls.append(1)
+                raise AssertionError("reader must never call handle.asarray()")
+
+        facts = FileFacts(
+            path="/data/multi.nd2",
+            sizes={"P": 4, "Z": 5, "C": 4, "Y": 6, "X": 8},
+            axes=["P", "Z", "C", "Y", "X"],
+            dtype=np.dtype(np.uint16),
+            voxel_um={"Z": 0.5, "Y": 0.2, "X": 0.2},
+            channel_names=["Black", "mCherry", "Black", "Cy5"],
+            position_names=["p0", "p1", "p2", "p3"],
+            is_legacy=False,
+            is_rgb=False,
+            dask_chunk=(1, 1, 4, 6, 8),
+            stamp=None,
+            channel_emission_nm=(None, 610.0, None, 670.0),
+            channel_colors=(None, None, None, None),
+        )
+        eager_strategy = Strategy("eager", "Eager", 2 * 5 * 6 * 8 * 2, 10**9, 0, 0, 2)
+
+        monkeypatch.setattr(reader_mod, "read_file_facts", lambda _p: facts)
+        monkeypatch.setattr(reader_mod, "resolve_strategy", lambda *a, **k: eager_strategy)
+        monkeypatch.setattr(reader_mod, "check_unchanged", lambda *a, **k: None)
+        monkeypatch.setattr(core, "nd2", types.SimpleNamespace(ND2File=MultiPosND2))
+        monkeypatch.setitem(sys.modules, "nd2", types.SimpleNamespace(ND2File=MultiPosND2))
+
+        tuples = reader_function("/data/multi.nd2")
+
+        assert asarray_calls == []
+        assert len(tuples) == 2, "only the 2 non-blank channels of P=0"
+        # Every P=0 frame read ONCE (5 Z frames total), never twice per channel and never P>0.
+        assert computed_blocks == [(0, z, 0, 0, 0) for z in range(5)], computed_blocks
+        assert isinstance(tuples[0][0], np.ndarray) and isinstance(tuples[1][0], np.ndarray)
+        np.testing.assert_array_equal(tuples[0][0], truth[0, :, 1, :, :])
+        np.testing.assert_array_equal(tuples[1][0], truth[0, :, 3, :, :])
+
+    def test_eager_drop_skips_unwanted_channel_chunks_when_c_is_chunked(self, monkeypatch) -> None:
+        import sys
+        import types
+
+        import dask.array as da
+
+        import napari_nd2_loader._core as core
+        import napari_nd2_loader._reader as reader_mod
+        from napari_nd2_loader._core import Strategy, FileFacts
+
+        truth = np.arange(2 * 3 * 4 * 4 * 4, dtype=np.uint16).reshape(2, 3, 4, 4, 4)
+        computed_blocks: list[tuple[int, ...]] = []
+
+        def read_block(block_id=None):
+            computed_blocks.append(tuple(block_id))
+            p, z, c = block_id[0], block_id[1], block_id[2]
+            if p != 0 or c in {0, 2}:
+                raise AssertionError(f"unwanted block {block_id} was computed")
+            return truth[p : p + 1, z : z + 1, c : c + 1, :, :]
+
+        class ChannelChunkedND2:
+            def __init__(self, _path):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def to_dask(self, **kwargs):
+                return da.map_blocks(
+                    read_block,
+                    chunks=((1, 1), (1, 1, 1), (1, 1, 1, 1), (4,), (4,)),
+                    dtype=np.uint16,
+                )
+
+        facts = FileFacts(
+            path="/data/cchunked.nd2",
+            sizes={"P": 2, "Z": 3, "C": 4, "Y": 4, "X": 4},
+            axes=["P", "Z", "C", "Y", "X"],
+            dtype=np.dtype(np.uint16),
+            voxel_um={"Z": 0.5, "Y": 0.2, "X": 0.2},
+            channel_names=["Black", "mCherry", "Black", "Cy5"],
+            position_names=["p0", "p1"],
+            is_legacy=False,
+            is_rgb=False,
+            dask_chunk=(1, 1, 1, 4, 4),
+            stamp=None,
+        )
+        eager_strategy = Strategy("eager", "Eager", 2 * 3 * 4 * 4 * 2, 10**9, 0, 0, 2)
+
+        monkeypatch.setattr(reader_mod, "read_file_facts", lambda _p: facts)
+        monkeypatch.setattr(reader_mod, "resolve_strategy", lambda *a, **k: eager_strategy)
+        monkeypatch.setattr(reader_mod, "check_unchanged", lambda *a, **k: None)
+        monkeypatch.setattr(core, "nd2", types.SimpleNamespace(ND2File=ChannelChunkedND2))
+        monkeypatch.setitem(sys.modules, "nd2", types.SimpleNamespace(ND2File=ChannelChunkedND2))
+
+        tuples = reader_function("/data/cchunked.nd2")
+
+        assert len(tuples) == 2
+        assert sorted(computed_blocks) == sorted((0, z, c, 0, 0) for z in range(3) for c in (1, 3))
+        np.testing.assert_array_equal(tuples[0][0], truth[0, :, 1, :, :])
+        np.testing.assert_array_equal(tuples[1][0], truth[0, :, 3, :, :])
+
+    def test_eager_drop_refuses_with_lazy_unavailable_when_to_dask_fails(self, monkeypatch) -> None:
+        """If to_dask cannot open the file, even an eager-sized drop hands over to the panel."""
+        import sys
+        import types
+
+        import napari_nd2_loader._core as core
+        import napari_nd2_loader._reader as reader_mod
+        from napari_nd2_loader._core import Strategy, FileFacts
+
+        asarray_calls: list[int] = []
+
+        class BrokenEagerND2:
+            def __init__(self, _path):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def to_dask(self, **kwargs):
+                raise RuntimeError("dask broken")
+
+            def asarray(self, *args, **kwargs):
+                asarray_calls.append(1)
+                return np.zeros((2, 3, 2, 4, 4), dtype=np.uint16)
+
+        facts = FileFacts(
+            path="/data/broken.nd2",
+            sizes={"P": 2, "Z": 3, "C": 2, "Y": 4, "X": 4},
+            axes=["P", "Z", "C", "Y", "X"],
+            dtype=np.dtype(np.uint16),
+            voxel_um={"Z": 0.5, "Y": 0.2, "X": 0.2},
+            channel_names=["DAPI", "Cy5"],
+            position_names=["p0", "p1"],
+            is_legacy=False,
+            is_rgb=False,
+            dask_chunk=None,
+            stamp=None,
+        )
+        eager_strategy = Strategy("eager", "Eager", 2 * 3 * 4 * 4 * 2, 10**9, 0, 0, 2)
+
+        monkeypatch.setattr(reader_mod, "read_file_facts", lambda _p: facts)
+        monkeypatch.setattr(reader_mod, "resolve_strategy", lambda *a, **k: eager_strategy)
+        monkeypatch.setattr(reader_mod, "check_unchanged", lambda *a, **k: None)
+        monkeypatch.setattr(core, "nd2", types.SimpleNamespace(ND2File=BrokenEagerND2))
+        monkeypatch.setitem(sys.modules, "nd2", types.SimpleNamespace(ND2File=BrokenEagerND2))
+
+        with pytest.raises(LazyUnavailableError) as caught:
+            reader_function("/data/broken.nd2")
+
+        assert "broken.nd2" in str(caught.value)
+        assert asarray_calls == [], "must never fall back to whole-file asarray()"
+
+    def test_eager_drop_handles_non_leading_position_axis(self, monkeypatch) -> None:
+        """P does not have to sit at axis 0."""
+        import sys
+        import types
+
+        import dask.array as da
+
+        import napari_nd2_loader._core as core
+        import napari_nd2_loader._reader as reader_mod
+        from napari_nd2_loader._core import Strategy, FileFacts
+
+        truth = np.arange(3 * 4 * 2 * 4 * 5, dtype=np.uint16).reshape(3, 4, 2, 4, 5)
+        computed_blocks: list[tuple[int, ...]] = []
+
+        def read_block(block_id=None):
+            computed_blocks.append(tuple(block_id))
+            z, p = block_id[0], block_id[1]
+            if p != 0:
+                raise AssertionError(f"non-zero P block computed: {block_id}")
+            return truth[z : z + 1, p : p + 1, :, :, :]
+
+        class ReorderedND2:
+            def __init__(self, _path):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def to_dask(self, **kwargs):
+                return da.map_blocks(
+                    read_block,
+                    chunks=((1, 1, 1), (1, 1, 1, 1), (2,), (4,), (5,)),
+                    dtype=np.uint16,
+                )
+
+        facts = FileFacts(
+            path="/data/reordered.nd2",
+            sizes={"Z": 3, "P": 4, "C": 2, "Y": 4, "X": 5},
+            axes=["Z", "P", "C", "Y", "X"],
+            dtype=np.dtype(np.uint16),
+            voxel_um={"Z": 0.5, "Y": 0.2, "X": 0.2},
+            channel_names=["DAPI", "Cy5"],
+            position_names=["p0", "p1", "p2", "p3"],
+            is_legacy=False,
+            is_rgb=False,
+            dask_chunk=(1, 1, 2, 4, 5),
+            stamp=None,
+        )
+        eager_strategy = Strategy("eager", "Eager", 2 * 3 * 4 * 5 * 2, 10**9, 0, 0, 2)
+
+        monkeypatch.setattr(reader_mod, "read_file_facts", lambda _p: facts)
+        monkeypatch.setattr(reader_mod, "resolve_strategy", lambda *a, **k: eager_strategy)
+        monkeypatch.setattr(reader_mod, "check_unchanged", lambda *a, **k: None)
+        monkeypatch.setattr(core, "nd2", types.SimpleNamespace(ND2File=ReorderedND2))
+        monkeypatch.setitem(sys.modules, "nd2", types.SimpleNamespace(ND2File=ReorderedND2))
+
+        tuples = reader_function("/data/reordered.nd2")
+
+        assert len(tuples) == 2
+        assert computed_blocks == [(z, 0, 0, 0, 0) for z in range(3)]
+        np.testing.assert_array_equal(tuples[0][0], truth[:, 0, 0, :, :])
+        np.testing.assert_array_equal(tuples[1][0], truth[:, 0, 1, :, :])
+
+    def test_file_open_failure_raises_oserror_not_lazy_unavailable(self, monkeypatch) -> None:
+        """If ND2File(target) itself fails, raise OSError rather than claiming to_dask failed."""
+        import sys
+        import types
+
+        from napari_nd2_loader import _core as core
+        from napari_nd2_loader import _reader as reader_mod
+        from napari_nd2_loader._core import Strategy, FileFacts, LazyUnavailableError
+
+        class UnopenableND2:
+            def __init__(self, _path):
+                raise RuntimeError("corrupt header")
+
+        facts = FileFacts(
+            path="/data/broken.nd2",
+            sizes={"Z": 2, "C": 1, "Y": 4, "X": 4},
+            axes=["Z", "C", "Y", "X"],
+            dtype=np.dtype(np.uint16),
+            voxel_um={"Z": 0.5, "Y": 0.2, "X": 0.2},
+            channel_names=["DAPI"],
+            position_names=["pos0"],
+            is_legacy=False,
+            is_rgb=False,
+            dask_chunk=(1, 1, 4, 4),
+            stamp=None,
+        )
+        eager_strategy = Strategy("eager", "Eager", 2 * 4 * 4 * 2, 10**9, 0, 0, 1)
+
+        monkeypatch.setattr(reader_mod, "read_file_facts", lambda _p: facts)
+        monkeypatch.setattr(reader_mod, "resolve_strategy", lambda *a, **k: eager_strategy)
+        monkeypatch.setattr(reader_mod, "check_unchanged", lambda *a, **k: None)
+        monkeypatch.setattr(core, "nd2", types.SimpleNamespace(ND2File=UnopenableND2))
+        monkeypatch.setitem(sys.modules, "nd2", types.SimpleNamespace(ND2File=UnopenableND2))
+
+        with pytest.raises(OSError) as exc_info:
+            reader_function("/data/broken.nd2")
+        assert not isinstance(exc_info.value, LazyUnavailableError)
+        assert "corrupt header" in str(exc_info.value)

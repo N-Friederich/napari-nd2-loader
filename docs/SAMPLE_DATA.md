@@ -7,19 +7,19 @@ request only.
 
 ```
 python scripts/download_samples.py
-ND2_TEST_FILES=.data/napari-nd2 pytest tests/test_real_files.py
+ND2_TEST_FILES=.data/napari-nd2-loader pytest tests/test_real_files.py
 ```
 
 Nothing imports that script. It sits in `scripts/`, which is not part of the
 installed package, so there is no path from installing the plugin, from napari
 discovering it, or from opening a file to any network access. Files land in
-`.data/napari-nd2/`, which is gitignored and pruned from both the wheel and the
+`.data/napari-nd2-loader/`, which is gitignored and pruned from both the wheel and the
 sdist. Nothing searches your home directory or your working directory.
 
 `docs/make_demo.py`, which records the README media, takes the same care and is
 under the same rule. Run with no arguments it fetches exactly one file, the
-Zenodo member recorded below, only when it is not already present, and verifies
-its CRC-32, size and SHA-256 before every use. A cached file that does not match
+Zenodo member recorded below, only when it is not already present, verifying
+its CRC-32 on inflation and its size and SHA-256 before every use. A cached file that does not match
 is refused and never opened. `--input PATH` records a file of your own instead,
 and nothing else is ever searched for: no environment variable, no
 home-directory glob, no working-directory search.
@@ -140,18 +140,24 @@ requirement. What was done to the pixels, so the derivation is on the record:
 
 * **a subset**: two of four positions and two of four channels are shown;
 * **cropped** to what a napari canvas shows at the recorded window size;
-* **scaled**, the GIF from a 1100 x 1000 window down to 900 x 818;
-* **animated**: the GIF is 170 frames at 10 fps of one continuous session;
+* **scaled**, the GIF from a 1360 x 860 window down to 880 x 556;
+* **animated**: the GIF is 304 frames at 10 fps (30.4 s) of one continuous
+  session;
 * **quantised**: the GIF is reduced to a 256-colour palette by ffmpeg
   (`palettegen` then `paletteuse`), so its colours are not the source's;
-* **contrast-stretched** for display by napari's own auto-contrast, so displayed
-  intensities are not raw values;
-* **rendered in 3D** by napari's maximum-intensity projection for the last
-  beats, and tiled by napari's grid mode;
+* **displayed with plugin default contrast**: each scalar channel uses the
+  plugin's own sampled contrast limits (1st and 99.5th percentiles over the
+  middle Z slice, every 4th row and column, shared across positions of the same
+  channel, with full dtype slider range and no script-side contrast adjustment),
+  so displayed intensities are mapped to screen rather than raw counts;
+* **rendered in 3D** by napari's maximum-intensity projection for the final
+  beats, zoomed out via visible mouse-wheel scroll events and tiled
+  automatically by the plugin's multi-position gallery;
 * **overlaid with a drawn cursor**: the GIF has an arrow pointer and a click ring
-  painted into each frame by the recorder. It is not a screen-captured pointer,
-  and every click it depicts corresponds to a real Qt event sent to that widget.
-  The two PNGs carry no cursor overlay.
+  painted into each frame by the recorder, scaled to the window's pixel ratio.
+  It is not a screen-captured pointer, and every click, scroll, and drag it
+  depicts corresponds to a real Qt event sent to that widget. The two PNGs carry
+  no cursor overlay.
 
 Attribution for those three files is "Lennart Hilbert, CC BY 4.0,
 doi:10.5281/zenodo.5229988", and this section is where it lives. To cite the

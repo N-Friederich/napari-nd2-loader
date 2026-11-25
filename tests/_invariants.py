@@ -16,8 +16,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from napari_nd2._files import DesiredState, plan_update
-from napari_nd2._registry import METADATA_KEY, registry
+from napari_nd2_loader._files import DesiredState, plan_update
+from napari_nd2_loader._registry import METADATA_KEY, registry
 
 #: The six invariants, in the order they are checked. Named here so every
 #: failure message uses the same words.
@@ -251,7 +251,7 @@ def orphans(viewer) -> list:
     is ours, is in the viewer, and belongs to no entry is one the panel can
     neither update nor remove.
     """
-    from napari_nd2._files import for_viewer
+    from napari_nd2_loader._files import for_viewer
 
     reachable: list = []
     for entry in for_viewer(viewer).entries():
@@ -265,7 +265,7 @@ def orphans(viewer) -> list:
 
 def check_all(viewer, *, where: str = "") -> None:
     """Every entry's invariants, and that no layer of ours is unreachable."""
-    from napari_nd2._files import for_viewer
+    from napari_nd2_loader._files import for_viewer
 
     broken: list[str] = []
     for entry in for_viewer(viewer).entries():

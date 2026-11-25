@@ -1,6 +1,6 @@
 """The suite refuses to describe a copy of the package nobody is editing.
 
-A non-editable `napari_nd2` in site-packages shadows the checkout for anything
+A non-editable `napari_nd2_loader` in site-packages shadows the checkout for anything
 run from a directory other than the repository root, and every test still passes.
 The header line naming the path is already there, and nobody reads a header that
 is usually right, so this fails the run instead.
@@ -23,14 +23,14 @@ SITE = Path("/env/lib/python3.12/site-packages")
 
 
 def _tree(root: Path, *names: str) -> dict[str, Path]:
-    return {f"napari_nd2.{name}": root / "napari_nd2" / f"{name}.py" for name in names}
+    return {f"napari_nd2_loader.{name}": root / "napari_nd2_loader" / f"{name}.py" for name in names}
 
 
 class TestASourceRun:
     def test_the_checkout_is_accepted(self) -> None:
         assert (
             provenance_complaint(
-                REPO / "napari_nd2",
+                REPO / "napari_nd2_loader",
                 _tree(REPO, "_core", "_reader"),
                 repo=REPO,
                 site=SITE,
@@ -42,7 +42,7 @@ class TestASourceRun:
     def test_a_shadowing_install_is_refused(self) -> None:
         """site-packages wins and nobody notices."""
         complaint = provenance_complaint(
-            SITE / "napari_nd2",
+            SITE / "napari_nd2_loader",
             _tree(SITE, "_core"),
             repo=REPO,
             site=SITE,
@@ -58,7 +58,7 @@ class TestAWheelRun:
     def test_site_packages_is_accepted(self) -> None:
         assert (
             provenance_complaint(
-                SITE / "napari_nd2",
+                SITE / "napari_nd2_loader",
                 _tree(SITE, "_core"),
                 repo=REPO,
                 site=SITE,
@@ -70,7 +70,7 @@ class TestAWheelRun:
     def test_the_source_tree_is_refused(self) -> None:
         """CI asks for the artifact, so describing the checkout instead is the same failure."""
         complaint = provenance_complaint(
-            REPO / "napari_nd2",
+            REPO / "napari_nd2_loader",
             _tree(REPO, "_core"),
             repo=REPO,
             site=SITE,
@@ -87,12 +87,12 @@ class TestAMixedTree:
 
         An empty submodule map is the control: nothing loaded, nothing to refuse.
         """
-        assert provenance_complaint(REPO / "napari_nd2", {}, repo=REPO, site=SITE, wheel=False) == ""
+        assert provenance_complaint(REPO / "napari_nd2_loader", {}, repo=REPO, site=SITE, wheel=False) == ""
 
         mixed = _tree(REPO, "_core", "_widget")
-        mixed["napari_nd2._bridge"] = Path("/somewhere/else/napari_nd2/_bridge.py")
+        mixed["napari_nd2_loader._bridge"] = Path("/somewhere/else/napari_nd2_loader/_bridge.py")
 
-        complaint = provenance_complaint(REPO / "napari_nd2", mixed, repo=REPO, site=SITE, wheel=False)
+        complaint = provenance_complaint(REPO / "napari_nd2_loader", mixed, repo=REPO, site=SITE, wheel=False)
 
         assert "more than one tree" in complaint
         assert "_bridge" in complaint
@@ -114,9 +114,9 @@ class TestTheGuardsOwnMachinery:
         The crash is in ``_package_dir``, not in the complaint: it has to give
         None rather than raise, and the complaint for None has to name the reason.
         """
-        import napari_nd2
+        import napari_nd2_loader
 
-        monkeypatch.setattr(napari_nd2, "__file__", None, raising=False)
+        monkeypatch.setattr(napari_nd2_loader, "__file__", None, raising=False)
 
         assert _package_dir() is None
 
@@ -130,11 +130,11 @@ class TestTheGuardsOwnMachinery:
         found = _package_dir()
 
         assert found is not None
-        assert found.name == "napari_nd2"
+        assert found.name == "napari_nd2_loader"
         assert found.is_dir(), found
 
     def test_a_sibling_distribution_is_not_read_as_one_of_ours(self, monkeypatch) -> None:
-        """The dot. Without it napari_nd2_extras is read as one of ours and refuses
+        """The dot. Without it napari_nd2_loader_extras is read as one of ours and refuses
         the whole session.
 
         The package and a real submodule are the positive control, so this cannot
@@ -143,17 +143,17 @@ class TestTheGuardsOwnMachinery:
         import sys
         import types
 
-        import napari_nd2._registry  # noqa: F401 - imported for the sweep to find
+        import napari_nd2_loader._registry  # noqa: F401 - imported for the sweep to find
 
-        stray = types.ModuleType("napari_nd2_extras")
-        stray.__file__ = "/somewhere/else/napari_nd2_extras/__init__.py"
-        monkeypatch.setitem(sys.modules, "napari_nd2_extras", stray)
+        stray = types.ModuleType("napari_nd2_loader_extras")
+        stray.__file__ = "/somewhere/else/napari_nd2_loader_extras/__init__.py"
+        monkeypatch.setitem(sys.modules, "napari_nd2_loader_extras", stray)
 
         loaded = _loaded_submodules()
 
-        assert "napari_nd2_extras" not in loaded
-        assert "napari_nd2" in loaded
-        assert "napari_nd2._registry" in loaded
+        assert "napari_nd2_loader_extras" not in loaded
+        assert "napari_nd2_loader" in loaded
+        assert "napari_nd2_loader._registry" in loaded
 
     def test_the_run_is_swept_a_third_time_when_it_ends(self) -> None:
         """A module imported inside a test body arrives after the second sweep."""

@@ -16,7 +16,7 @@ inputs:
     required: false
     default: /tmp/fresh
   list-plugin:
-    description: Also run `npe2 list` and require napari-nd2 in its output.
+    description: Also run `npe2 list` and require napari-nd2-loader in its output.
     required: false
     default: "false"
 
@@ -43,16 +43,17 @@ runs:
         dist = sys.argv[1]
 
         ALLOWED_WHEEL = {
-            "napari_nd2/__init__.py",
-            "napari_nd2/_bridge.py",
-            "napari_nd2/_core.py",
-            "napari_nd2/_files.py",
-            "napari_nd2/_reader.py",
-            "napari_nd2/_registry.py",
-            "napari_nd2/_settings.py",
-            "napari_nd2/_utils.py",
-            "napari_nd2/_widget.py",
-            "napari_nd2/napari.yaml",
+            "napari_nd2_loader/__init__.py",
+            "napari_nd2_loader/_bridge.py",
+            "napari_nd2_loader/_core.py",
+            "napari_nd2_loader/_display.py",
+            "napari_nd2_loader/_files.py",
+            "napari_nd2_loader/_reader.py",
+            "napari_nd2_loader/_registry.py",
+            "napari_nd2_loader/_settings.py",
+            "napari_nd2_loader/_utils.py",
+            "napari_nd2_loader/_widget.py",
+            "napari_nd2_loader/napari.yaml",
         }
         # Everything setuptools itself writes into the metadata directory.
         ALLOWED_DIST_INFO = {"METADATA", "WHEEL", "RECORD", "entry_points.txt", "top_level.txt"}
@@ -113,7 +114,7 @@ runs:
       shell: bash
       # From the runner's temp directory, never the checkout. `python -c` puts
       # the current directory first on sys.path, so from the repository root this
-      # imports ./napari_nd2, the source tree, and never loads the wheel it is
+      # imports ./napari_nd2_loader, the source tree, and never loads the wheel it is
       # meant to be proving. The assertion makes that visible instead of silent.
       working-directory: ${{ runner.temp }}
       run: |
@@ -121,15 +122,15 @@ runs:
         import pathlib
         import sysconfig
 
-        import napari_nd2
-        from napari_nd2._widget import ND2DockWidget
+        import napari_nd2_loader
+        from napari_nd2_loader._widget import ND2DockWidget
 
-        print("napari_nd2.__file__:", napari_nd2.__file__)
+        print("napari_nd2_loader.__file__:", napari_nd2_loader.__file__)
         site = pathlib.Path(sysconfig.get_paths()["purelib"]).resolve()
-        module = pathlib.Path(napari_nd2.__file__).resolve()
+        module = pathlib.Path(napari_nd2_loader.__file__).resolve()
         if site not in module.parents:
             raise SystemExit(f"imported {module}, not the wheel under {site}")
-        print("reader:", napari_nd2.get_reader("/x.nd2") is not None)
+        print("reader:", napari_nd2_loader.get_reader("/x.nd2") is not None)
         print("widget:", ND2DockWidget.__name__)
         PY
 
@@ -142,8 +143,9 @@ runs:
       working-directory: ${{ runner.temp }}
       run: |
         set -euo pipefail
-        "${{ inputs.venv }}/bin/npe2" validate napari-nd2
+        "${{ inputs.venv }}/bin/npe2" validate napari-nd2-loader
         if [ "${{ inputs.list-plugin }}" = "true" ]; then
-          "${{ inputs.venv }}/bin/npe2" list | grep -q 'napari-nd2'
-          echo "npe2 lists napari-nd2"
+          listed="$("${{ inputs.venv }}/bin/npe2" list)"
+          printf '%s\n' "$listed" | grep -q 'napari-nd2-loader'
+          echo "npe2 lists napari-nd2-loader"
         fi

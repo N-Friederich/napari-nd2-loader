@@ -12,8 +12,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-import napari_nd2._widget as widget_module
-from napari_nd2._widget import ND2ReaderWidget
+import napari_nd2_loader._widget as widget_module
+from napari_nd2_loader._widget import ND2ReaderWidget
 
 from ._fakes import FakeViewer, make_nd2_class, patch_nd2_file
 
@@ -113,7 +113,7 @@ def test_the_slot_lets_the_one_error_a_script_can_act_on_through(qtbot, monkeypa
     Catching it here would leave a scripted caller with no way to hear about it,
     which is the reason the guard names it.
     """
-    from napari_nd2 import LazyUnavailableError
+    from napari_nd2_loader import LazyUnavailableError
 
     widget, _viewer = _widget_with_fifteen_layers(qtbot, monkeypatch)
     widget._notify = lambda _m: None

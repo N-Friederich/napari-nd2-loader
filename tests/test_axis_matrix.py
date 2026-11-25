@@ -11,9 +11,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-import napari_nd2._widget as widget_module
-from napari_nd2 import _settings
-from napari_nd2._registry import METADATA_KEY
+import napari_nd2_loader._widget as widget_module
+from napari_nd2_loader import _settings
+from napari_nd2_loader._registry import METADATA_KEY
 
 from ._fakes import FakeViewer, make_nd2_class, patch_nd2_file
 

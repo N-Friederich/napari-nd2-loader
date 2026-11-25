@@ -22,9 +22,9 @@ import numpy as np
 import pytest
 from napari.components import ViewerModel
 
-import napari_nd2._widget as widget_module
-from napari_nd2 import _settings
-from napari_nd2._widget import ND2ReaderWidget
+import napari_nd2_loader._widget as widget_module
+from napari_nd2_loader import _settings
+from napari_nd2_loader._widget import ND2ReaderWidget
 
 from ._fakes import make_nd2_class, patch_nd2_file
 
@@ -88,7 +88,8 @@ class TestTheFlipWithAnnotationsPresent:
         widget._notify = lambda _m: None
 
         _select_ours(widget, viewer)
-        widget._apply_scale_to_group(physical=physical)
+        (widget._units_physical_radio if physical else widget._units_pixels_radio).setChecked(True)
+        widget._update_into_napari()
 
         assert tuple(viewer.layers[0].scale) == expected
 
@@ -99,7 +100,8 @@ class TestTheFlipWithAnnotationsPresent:
         widget._notify = lambda _m: None
 
         _select_ours(widget, viewer)
-        widget._apply_scale_to_group(physical=True)
+        widget._units_physical_radio.setChecked(True)
+        widget._update_into_napari()
 
         assert tuple(points.scale) == (1.0, 1.0, 1.0)
         np.testing.assert_array_equal(points.data, before_data)
@@ -118,10 +120,11 @@ class TestTheWarningLine:
 
         message = widget._annotation_warning.message()
         assert message, f"{kind} raised no warning"
-        assert kind in message
-        assert "1 annotation layer" in message
-        assert "may misalign" in message
-        assert "not transformed with ND2 images" in message
+        expected_kind = "masks (Labels)" if kind == "labels" else kind.capitalize()
+        assert expected_kind in message
+        assert "1 drawn layer" in message
+        assert "move an image out from under" in message
+        assert "do not follow" in message or "does not follow" in message
 
     def test_it_appears_on_insert_and_goes_on_remove(self, qtbot, monkeypatch) -> None:
         """Empty before, counted while present, empty again after; an Image is not counted.
@@ -137,13 +140,14 @@ class TestTheWarningLine:
         assert warning.message() == ""
 
         points = viewer.add_points([[0, 1, 1]], name="drawn")
-        assert "1 annotation layer" in warning.message()
+        assert "1 drawn layer" in warning.message()
 
         labels = viewer.add_labels(np.zeros((4, 8, 6), np.int32), name="l")
-        assert "2 annotation layers" in warning.message()
+        assert "2 drawn layers" in warning.message()
+        assert "masks (Labels)" in warning.message()
 
         viewer.layers.remove(points)
-        assert "1 annotation layer" in warning.message()
+        assert "1 drawn layer" in warning.message()
 
         viewer.layers.remove(labels)
         assert warning.message() == ""
@@ -158,7 +162,7 @@ class TestTheWarningLine:
         widget._units_physical_radio.setChecked(True)
         widget._load_into_napari()
 
-        assert any("annotation" in note for note in notes), notes
+        assert any("drawn layer" in note for note in notes), notes
 
 
 class TestTheListenersAreReleased:

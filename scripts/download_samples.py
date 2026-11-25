@@ -10,7 +10,7 @@ there is no import path from installing the plugin, from napari discovering it,
 or from opening a file to any of this. That is structural rather than a promise:
 the package cannot reach a module that is not shipped with it.
 
-The file lands in ``.data/napari-nd2/`` at the repository root, which is
+The file lands in ``.data/napari-nd2-loader/`` at the repository root, which is
 gitignored and pruned from both the wheel and the sdist. Nothing here searches
 your home directory or your working directory for anything.
 
@@ -57,7 +57,7 @@ SAMPLES: tuple[Sample, ...] = (
 )
 
 #: At the repository root, gitignored and pruned from the wheel and the sdist.
-DATA_DIR = Path(__file__).resolve().parent.parent / ".data" / "napari-nd2"
+DATA_DIR = Path(__file__).resolve().parent.parent / ".data" / "napari-nd2-loader"
 
 _CHUNK = 1 << 20
 
@@ -147,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dir", type=Path, default=DATA_DIR, help=f"where to put them (default {DATA_DIR})")
     args = parser.parse_args(argv)
 
-    print(f"napari-nd2 samples -> {args.dir}")
+    print(f"napari-nd2-loader samples -> {args.dir}")
     failures = 0
     for sample in SAMPLES:
         try:

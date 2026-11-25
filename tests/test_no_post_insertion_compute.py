@@ -17,24 +17,14 @@ import pathlib
 import numpy as np
 import pytest
 
-import napari_nd2
+import napari_nd2_loader
 
 #: The package AS IMPORTED, not a path guessed from where the tests live. Derived
 #: from the tests directory it points at nothing when the suite runs from a built
 #: wheel outside the checkout, which is the run CI makes, and every AST scan in
 #: this file then walks an empty glob and passes. It also reads the copy actually
 #: under test, which is the rule the provenance guard applies to everything else.
-PACKAGE = pathlib.Path(napari_nd2.__file__).resolve().parent
-
-#: Every call that can turn a lazy array into memory, with the reason it is safe.
-#: A new one appearing here is a decision, not an accident, so the audit is a
-#: test rather than a comment.
-AUDITED = {
-    ("_reader.py", "np.asarray"): "eager read, before any layer exists for that array",
-    ("_widget.py", "np.asarray"): "eager read and eager compute, both before the layer is added",
-    ("_widget.py", "zoom"): "scipy resample of an array already in memory, before the layer is added",
-}
-
+PACKAGE = pathlib.Path(napari_nd2_loader.__file__).resolve().parent
 
 #: Functions a materialising call is allowed to appear in. Everything here runs
 #: before any layer exists for the array it touches, which is the whole
@@ -44,8 +34,98 @@ AUDITED = {
 #: _widget.py is indistinguishable from the pre-insertion one two hundred lines
 #: above it.
 AUDITED = {
-    ("_reader.py", "_arrays_for_first_position", "np.asarray"): "eager read, before any layer exists",
-    ("_reader.py", "_arrays_for_first_position", "asarray"): "the same call, recorded under its bare name",
+    (
+        "_core.py",
+        "_compute_sampled_plane",
+        "compute",
+    ): "synchronous sample of 1-3 frames before insertion for initial contrast limits",
+    (
+        "_core.py",
+        "_compute_sampled_plane",
+        "np.asarray",
+    ): "converts a sampled pre-insertion plane for initial contrast limits",
+    (
+        "_core.py",
+        "_compute_sampled_plane",
+        "asarray",
+    ): "the same call, recorded under its bare name",
+    (
+        "_core.py",
+        "_percentiles_from_samples",
+        "np.asarray",
+    ): "flattens already-sampled planes in memory for contrast percentiles",
+    (
+        "_core.py",
+        "_percentiles_from_samples",
+        "asarray",
+    ): "the same call, recorded under its bare name",
+    (
+        "_core.py",
+        "_sample_layer_planes",
+        "_compute_sampled_plane",
+    ): "pre-insertion plane sampler calling the audited frame sampler",
+    (
+        "_core.py",
+        "sampled_contrast_limits",
+        "_sample_layer_planes",
+    ): "pre-insertion single-layer contrast sampler calling the plane sampler",
+    (
+        "_core.py",
+        "sampled_channel_contrast_limits",
+        "_sample_layer_planes",
+    ): "pre-insertion pooled multi-position contrast sampler calling the plane sampler",
+    (
+        "_core.py",
+        "_sample_position_channel_planes",
+        "_sample_layer_planes",
+    ): "single-channel delegation inside the pre-insertion position sampler",
+    (
+        "_core.py",
+        "_sample_position_channel_planes",
+        "_compute_sampled_plane",
+    ): "pre-insertion frame-shared contrast sampler calling the audited frame sampler",
+    (
+        "_core.py",
+        "sampled_position_contrast_limits",
+        "_sample_position_channel_planes",
+    ): "pre-insertion position contrast sampler calling the frame-shared sampler",
+    (
+        "_core.py",
+        "sampled_positions_contrast_limits",
+        "_sample_position_channel_planes",
+    ): "pre-insertion pooled multi-position lazy contrast sampler calling the frame-shared sampler",
+    (
+        "_reader.py",
+        "_read_one",
+        "sampled_contrast_limits",
+    ): "drop reader contrast fallback on arrays before layer tuples are returned",
+    (
+        "_reader.py",
+        "_arrays_for_first_position",
+        "sampled_contrast_limits",
+    ): "drop reader contrast sampling on P=0 arrays before layer tuples are returned",
+    (
+        "_reader.py",
+        "_arrays_for_first_position",
+        "sampled_position_contrast_limits",
+    ): "drop reader frame-shared contrast sampling on lazy P=0 before splitting channels",
+    (
+        "_reader.py",
+        "_materialize_channels",
+        "np.asarray",
+    ): "eager per-block read of P=0 wanted channels, before insertion",
+    ("_reader.py", "_materialize_channels", "asarray"): "the same call, recorded under its bare name",
+    ("_reader.py", "_materialize_channels", "compute"): "per-block compute of P=0 wanted channels, before insertion",
+    (
+        "_widget.py",
+        "_prepare_selection",
+        "sampled_channel_contrast_limits",
+    ): "widget Load/Update eager pooled contrast sampling before layers are inserted",
+    (
+        "_widget.py",
+        "_prepare_selection",
+        "sampled_positions_contrast_limits",
+    ): "widget Load/Update lazy pooled frame-shared contrast sampling before layers are inserted",
     ("_widget.py", "_prepare_selection", "np.asarray"): "eager read and eager compute, before the layer is added",
     ("_widget.py", "_prepare_selection", "asarray"): "the same call, recorded under its bare name",
     ("_widget.py", "_prepare_selection", "compute"): "arr.compute() on a lazy array being made eager, before insertion",
@@ -76,7 +156,23 @@ def _materialising_calls() -> set[tuple[str, str, str]]:
     long as its receiver is a local name.
     """
     found: set[tuple[str, str, str]] = set()
-    watched = {"compute", "persist", "np.asarray", "np.array", "dask.compute", "zoom", "asarray", "array"}
+    watched = {
+        "compute",
+        "persist",
+        "np.asarray",
+        "np.array",
+        "dask.compute",
+        "zoom",
+        "asarray",
+        "array",
+        "_compute_sampled_plane",
+        "_sample_layer_planes",
+        "_sample_position_channel_planes",
+        "sampled_contrast_limits",
+        "sampled_channel_contrast_limits",
+        "sampled_position_contrast_limits",
+        "sampled_positions_contrast_limits",
+    }
     for path in _package_sources():
         tree = ast.parse(path.read_text())
         holder: dict[int, str] = {}
@@ -137,8 +233,8 @@ def test_nothing_listens_to_the_viewer_for_display_changes() -> None:
 
 class TestTheMemoryLineEstimatesThe3dPull:
     def test_the_memory_line_says_what_3d_will_pull(self, qtbot, monkeypatch) -> None:
-        import napari_nd2._widget as widget_module
-        from napari_nd2._widget import ND2ReaderWidget
+        import napari_nd2_loader._widget as widget_module
+        from napari_nd2_loader._widget import ND2ReaderWidget
 
         from ._fakes import FakeViewer, make_nd2_class, patch_nd2_file
 
@@ -158,8 +254,8 @@ class TestTheMemoryLineEstimatesThe3dPull:
 
     def _widget_with_free(self, qtbot, monkeypatch, free):
         """A lazy 3D selection, against a chosen amount of free memory."""
-        import napari_nd2._widget as widget_module
-        from napari_nd2._widget import ND2ReaderWidget
+        import napari_nd2_loader._widget as widget_module
+        from napari_nd2_loader._widget import ND2ReaderWidget
 
         from ._fakes import FakeViewer, make_nd2_class, patch_nd2_file
 
@@ -204,7 +300,7 @@ class TestTheMemoryLineEstimatesThe3dPull:
 
     def test_the_warning_follows_the_threshold_rather_than_a_fixed_number(self, qtbot, monkeypatch) -> None:
         """8 GiB is most of a laptop and nothing on a workstation."""
-        import napari_nd2._widget as widget_module
+        import napari_nd2_loader._widget as widget_module
 
         widget = self._widget_with_free(qtbot, monkeypatch, free=1000)
         pull = widget._volume_pull_bytes(widget.resolve_strategy())
@@ -244,7 +340,8 @@ def test_the_reader_is_qt_free_when_imported_headless() -> None:
     import subprocess
 
     code = (
-        "import sys, napari_nd2, napari_nd2._reader, napari_nd2._core, napari_nd2._registry; "
+        "import sys, napari_nd2_loader, napari_nd2_loader._reader, "
+        "napari_nd2_loader._core, napari_nd2_loader._registry; "
         "print(any(m.startswith(('qtpy', 'PyQt', 'PySide')) for m in sys.modules))"
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=180)
@@ -268,7 +365,7 @@ class TestTheLazyArrayIsNotResourceBacked:
 
         if not SAMPLE.exists():
             pytest.skip("run scripts/download_samples.py for the real ND2 this needs")
-        from napari_nd2._reader import reader_function
+        from napari_nd2_loader._reader import reader_function
 
         data = reader_function(str(SAMPLE))[0][0]
 
@@ -278,7 +375,7 @@ class TestTheLazyArrayIsNotResourceBacked:
     def test_the_widget_ships_one_too(self, qtbot) -> None:
         from napari.components import ViewerModel
 
-        from napari_nd2._widget import ND2ReaderWidget
+        from napari_nd2_loader._widget import ND2ReaderWidget
         from tests.test_reader_contract import SAMPLE
 
         if not SAMPLE.exists():
@@ -299,7 +396,7 @@ class TestTheLazyArrayIsNotResourceBacked:
         Without this, emptying LAZY_KWARGS passes every call-site check by
         construction and puts the segfaulting wrapper back on a green suite.
         """
-        from napari_nd2._core import LAZY_KWARGS
+        from napari_nd2_loader._core import LAZY_KWARGS
 
         assert LAZY_KWARGS == {"wrapper": False, "copy": True}
 
@@ -367,16 +464,16 @@ class TestTheLazyArrayIsNotResourceBacked:
         """
         import importlib
 
-        from napari_nd2 import _core
+        from napari_nd2_loader import _core
 
         wrong = []
         for path in _package_sources():
             if path.stem == "__init__":
                 continue
-            module = importlib.import_module(f"napari_nd2.{path.stem}")
+            module = importlib.import_module(f"napari_nd2_loader.{path.stem}")
             for name, value in vars(module).items():
                 if not isinstance(value, dict):
                     continue
                 if name.endswith("LAZY_KWARGS") and value is not _core.LAZY_KWARGS:
-                    wrong.append(f"napari_nd2.{path.stem}.{name}")
+                    wrong.append(f"napari_nd2_loader.{path.stem}.{name}")
         assert wrong == [], f"these are not the one dict from _core: {wrong}"

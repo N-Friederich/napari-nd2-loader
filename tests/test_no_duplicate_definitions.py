@@ -22,13 +22,13 @@ from pathlib import Path
 
 import pytest
 
-import napari_nd2
+import napari_nd2_loader
 
 #: Located through the import rather than as a path beside the tests, so this
 #: runs against whatever is actually installed. Resolved relatively it skips
 #: silently when the suite runs from outside the source tree, which is how the
 #: Qt/napari matrix runs it.
-PACKAGE = Path(napari_nd2.__file__).resolve().parent
+PACKAGE = Path(napari_nd2_loader.__file__).resolve().parent
 _SOURCES = sorted(PACKAGE.glob("*.py"))
 
 #: Decorators under which a repeated name is intentional rather than a mistake.
@@ -78,7 +78,7 @@ def test_the_package_sources_were_found() -> None:
     """An empty parameter set skips silently, which would hide the test below.
 
     Named files rather than ``assert _SOURCES``: the glob sits beside
-    ``napari_nd2.__file__``, so it finds ``__init__.py`` for any import that
+    ``napari_nd2_loader.__file__``, so it finds ``__init__.py`` for any import that
     succeeds at all and a bare truthiness check cannot fail from inside a source
     checkout. Naming every module the scan is for means an install carrying no
     sources, or a module renamed out from under the scan, says so instead of

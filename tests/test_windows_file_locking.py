@@ -10,7 +10,7 @@ It RECORDS the behaviour rather than asserting a guess at it. Both outcomes are
 legitimate and the plugin has to cope with whichever one is real:
 
 * the rename and the delete succeed, and a later slice fails when it reopens a
-  path that has moved. That is the POSIX behaviour, and napari_nd2 reports it as
+  path that has moved. That is the POSIX behaviour, and napari_nd2_loader reports it as
   a message naming the file rather than as a renderer traceback.
 * the rename and the delete are refused with a sharing violation while the lazy
   layer lives. Then a Windows user cannot tidy up their own files until they
@@ -24,6 +24,7 @@ settles the question without leaving the Windows cell permanently red.
 
 from __future__ import annotations
 
+import os
 import sys
 import shutil
 from pathlib import Path
@@ -31,10 +32,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from napari_nd2._core import read_file_facts
-from napari_nd2._reader import reader_function
+from napari_nd2_loader._core import read_file_facts
+from napari_nd2_loader._reader import reader_function
 
-SAMPLE = Path(__file__).resolve().parent.parent / ".data" / "napari-nd2" / "header_test1.nd2"
+SAMPLE = Path(__file__).resolve().parent.parent / ".data" / "napari-nd2-loader" / "header_test1.nd2"
 
 windows_only = pytest.mark.skipif(
     sys.platform != "win32",
@@ -60,13 +61,32 @@ def _describe(action) -> str:
     return "allowed"
 
 
+def _same_path(candidate: str, target: Path) -> bool:
+    """Whether an open-file path from psutil refers to ``target`` on Windows.
+
+    GitHub's Windows runners put ``tmp_path`` under an 8.3 short name
+    (``RUNNER~1``) while ``psutil.Process().open_files()`` returns the resolved
+    Win32 long path (sometimes prefixed with ``\\\\?\\``), so plain string
+    equality misses open handles on the same file.
+    """
+    cleaned = candidate[4:] if candidate.startswith("\\\\?\\") else candidate
+    try:
+        if Path(cleaned).samefile(target):
+            return True
+    except OSError:
+        pass
+    try:
+        return os.path.normcase(str(Path(cleaned).resolve())) == os.path.normcase(str(target.resolve()))
+    except OSError:
+        return cleaned.lower() == str(target).lower()
+
+
 def _open_handles(target: Path) -> list[str]:
     """Every open descriptor in this process pointing at ``target``."""
     import psutil
 
-    wanted = str(target).lower()
     try:
-        return [f.path for f in psutil.Process().open_files() if f.path.lower() == wanted]
+        return [f.path for f in psutil.Process().open_files() if _same_path(f.path, target)]
     except psutil.Error:  # pragma: no cover - platform refusal, not a result
         return []
 

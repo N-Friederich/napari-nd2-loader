@@ -1,18 +1,20 @@
 from __future__ import annotations
 
+import re
 import contextlib
 from typing import Any, NamedTuple
 from pathlib import Path
 from functools import partial
 from itertools import pairwise
 from dataclasses import replace
+from collections.abc import Mapping
 
 import nd2
 import numpy as np
 import napari
 import dask.array as da
 from qtpy.QtGui import QFontMetrics
-from qtpy.QtCore import Qt, QSize, QTimer, QSignalBlocker
+from qtpy.QtCore import Qt, QSize, QEvent, QTimer, QSignalBlocker
 from scipy.ndimage import zoom
 from qtpy.QtWidgets import (
     QLabel,
@@ -31,13 +33,16 @@ from qtpy.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QApplication,
     QButtonGroup,
     QRadioButton,
+    QStyleOptionButton,
 )
 from napari.utils.notifications import show_info
 
+from . import _display as display
 from ._core import (
     LAZY_KWARGS,
     _LEGACY_HINT,
@@ -52,21 +57,34 @@ from ._core import (
     stamp_file,
     _suppressed,
     update_peak,
+    colour_notes,
     format_bytes,
     guard_blocks,
     _format_voxel,
     _scaled_voxel,
     absolute_path,
     channel_labels,
+    _safe_text_info,
     check_unchanged,
+    _safe_experiment,
+    display_defaults,
+    channel_colormaps,
+    raw_position_name,
     _uncalibrated_axes,
     _safe_channel_names,
     _describe_file_error,
     _safe_position_names,
     _safe_voxel_sizes_um,
+    _safe_channel_spectra,
+    format_position_label,
     imagecodecs_available,
     _dtype_from_attributes,
+    _safe_channel_acquisition,
+    layer_acquisition_metadata,
+    apply_contrast_limits_range,
+    sampled_channel_contrast_limits,
     _blank_channel_indices_from_names,
+    sampled_positions_contrast_limits,
 )
 from ._files import (
     Recipe,
@@ -150,18 +168,65 @@ def _elide_middle(metrics: QFontMetrics, text: str, budget: int) -> str:
 
     Written out rather than left to ``QFontMetrics.elidedText``, which marks the cut
     with a single-character ellipsis. Three dots is the house rule and survives being
-    copied out of the panel into plain text.
+    copied out of the panel into plain text. Binary search keeps resize cost
+    logarithmic even with hundreds of long position names.
     """
-    if metrics.horizontalAdvance(text) <= budget:
+    orig_w = metrics.horizontalAdvance(text)
+    if orig_w <= budget:
         return text
-    keep = len(text)
-    while keep > 8:
-        keep -= 1
+    max_keep = len(text) - 4
+    if max_keep < 2:
+        return text
+    lo, hi = 2, max_keep
+    best: str | None = None
+    while lo <= hi:
+        keep = (lo + hi) // 2
         head, tail = (keep + 1) // 2, keep // 2
         candidate = f"{text[:head]}...{text[-tail:]}"
         if metrics.horizontalAdvance(candidate) <= budget:
-            return candidate
-    return text[:8] + "..."
+            best = candidate
+            lo = keep + 1
+        else:
+            hi = keep - 1
+    if best is not None:
+        return best
+    smallest = f"{text[:1]}...{text[-1:]}"
+    return smallest if metrics.horizontalAdvance(smallest) < orig_w else text
+
+
+def _elide_position_label(metrics: QFontMetrics, text: str, budget: int) -> str:
+    """Shorten only the acquisition name after ``pos{i} · ``, keeping the 0-based index intact."""
+    if metrics.horizontalAdvance(text) <= budget:
+        return text
+    prefix, sep, name = text.partition(" \u00b7 ")
+    if not sep or not name:
+        return text
+    head = f"{prefix}{sep}"
+    rem = budget - metrics.horizontalAdvance(head)
+    if rem > 0:
+        if metrics.horizontalAdvance(name) <= rem:
+            return text
+        if len(name) >= 8:
+            elided = _elide_middle(metrics, name, rem)
+            left, dots, right = elided.partition("...")
+            if dots and len(left) >= 2 and len(right) >= 2 and metrics.horizontalAdvance(elided) <= rem:
+                return f"{head}{elided}"
+        # Try keeping the trailing characters (well/site suffixes often differ at the end)
+        # or leading characters when the remaining budget is tight.
+        max_chars = len(name) - 1
+        lo, hi = 1, max_chars
+        best_tail: str | None = None
+        while lo <= hi:
+            keep = (lo + hi) // 2
+            cand = f"...{name[-keep:]}"
+            if metrics.horizontalAdvance(cand) <= rem:
+                best_tail = cand
+                lo = keep + 1
+            else:
+                hi = keep - 1
+        if best_tail is not None:
+            return f"{head}{best_tail}"
+    return f"{prefix}..."
 
 
 class _ElidingButton(QPushButton):
@@ -213,9 +278,247 @@ class _ElidingButton(QPushButton):
         self.setText(_elide_middle(self.fontMetrics(), self._full, max(1, self.width() - self._padding)))
 
 
+class _ElidingCheckBox(QCheckBox):
+    """A checkbox that keeps long acquisition position names inside the dock width budget."""
+
+    MIN_CHARACTERS = 6
+    DEFAULT_BUDGET = 95
+
+    def __init__(self, full_text: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._full = full_text
+        self._laid_out = False
+        self.setToolTip(full_text)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, self.sizePolicy().verticalPolicy())
+        self._refresh_elided_text(self.DEFAULT_BUDGET)
+
+    def full_text(self) -> str:
+        """The complete label regardless of how much fits at the current dock width."""
+        return self._full
+
+    def _indicator_padding(self) -> int:
+        style = self.style()
+        if style is None:
+            return 28
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        indicator = style.pixelMetric(QStyle.PixelMetric.PM_IndicatorWidth, opt, self)
+        spacing = style.pixelMetric(QStyle.PixelMetric.PM_CheckBoxLabelSpacing, opt, self)
+        return max(20, indicator + spacing + 6)
+
+    def _refresh_elided_text(self, budget: int) -> None:
+        shown = _elide_position_label(self.fontMetrics(), self._full, max(24, budget))
+        escaped = shown.replace("&", "&&")
+        if escaped != self.text():
+            self.setText(escaped)
+
+    def minimumSizeHint(self) -> QSize:
+        pad = self._indicator_padding()
+        fm = self.fontMetrics()
+        full_w = pad + fm.horizontalAdvance(self._full)
+        floor_w = pad + fm.horizontalAdvance("M" * self.MIN_CHARACTERS)
+        return QSize(min(full_w, floor_w), super().sizeHint().height())
+
+    def sizeHint(self) -> QSize:
+        pad = self._indicator_padding()
+        fm = self.fontMetrics()
+        full_w = pad + fm.horizontalAdvance(self._full)
+        cap_w = pad + self.DEFAULT_BUDGET
+        return QSize(min(full_w, cap_w), super().sizeHint().height())
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._laid_out = True
+        self._refresh_elided_text(self.width() - self._indicator_padding())
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event is not None and event.type() in (
+            QEvent.Type.StyleChange,
+            QEvent.Type.FontChange,
+            QEvent.Type.Polish,
+        ):
+            budget = self.width() - self._indicator_padding() if self._laid_out else self.DEFAULT_BUDGET
+            self._refresh_elided_text(budget)
+
+
 #: Colour for a warning line. Legible on both a dark and a light theme, because napari's
 #: theme colours are not public API. Amber, not red: nothing here is an error.
 _WARNING_COLOUR = "#d08b18"
+
+
+_REAL_QMESSAGEBOX_WARNING = QMessageBox.warning
+
+_DTYPE_LABELS = {
+    "uint8": "8-bit",
+    "int8": "8-bit signed",
+    "uint16": "16-bit",
+    "int16": "16-bit signed",
+    "uint32": "32-bit",
+    "int32": "32-bit signed",
+    "float32": "32-bit float",
+    "float64": "64-bit float",
+}
+
+_DRAWN_KIND_LABELS = {
+    "labels": "masks (Labels)",
+    "points": "Points",
+    "shapes": "Shapes",
+    "tracks": "Tracks",
+    "vectors": "Vectors",
+    "surface": "Surface",
+}
+
+
+def _format_dtype(dtype) -> str:
+    """Bit-depth label a Fiji user reads directly (e.g. ``uint16`` -> ``16-bit``)."""
+    name = np.dtype(dtype).name
+    return _DTYPE_LABELS.get(name, name)
+
+
+def _friendly_layer_kind(kind: str) -> str:
+    return _DRAWN_KIND_LABELS.get(kind.lower(), kind)
+
+
+def _format_size_line(axes: list[str], sizes: dict[str, int], dtype, *, is_rgb: bool = False) -> str:
+    """Plain-English image dimensions in Fiji's Image > Properties style."""
+    parts: list[str] = []
+    if "X" in sizes and "Y" in sizes:
+        parts.append(f"{int(sizes['X'])} × {int(sizes['Y'])} pixels")
+    else:
+        for ax in ("X", "Y"):
+            if ax in sizes:
+                parts.append(f"{ax} {int(sizes[ax])}")
+    if "Z" in sizes:
+        z = int(sizes["Z"])
+        parts.append(f"{z} slice{'s' if z != 1 else ''} (Z)")
+    if "T" in sizes:
+        t = int(sizes["T"])
+        parts.append(f"{t} frame{'s' if t != 1 else ''} (T)")
+    if "C" in sizes:
+        c = int(sizes["C"])
+        parts.append(f"{c} channel{'s' if c != 1 else ''}")
+    if "P" in sizes and int(sizes["P"]) > 1:
+        p = int(sizes["P"])
+        parts.append(f"{p} positions")
+    if "S" in sizes:
+        s = int(sizes["S"])
+        parts.append(f"colour, {s} per pixel" if is_rgb else f"{s} samples (S)")
+    for ax in axes:
+        if ax not in {"X", "Y", "Z", "T", "C", "P", "S"} and ax in sizes:
+            parts.append(f"{ax} {int(sizes[ax])}")
+    parts.append(_format_dtype(dtype))
+    return ", ".join(parts)
+
+
+def _format_pixel_size_line(voxel_um: dict[str, float | None], axes: list[str]) -> str:
+    """Plain-English pixel size and voxel depth."""
+    vx = voxel_um.get("X")
+    vy = voxel_um.get("Y")
+    vz = voxel_um.get("Z")
+    has_z = "Z" in axes
+    if vx is None and vy is None:
+        if not has_z:
+            return "not recorded (uncalibrated)"
+        depth = f"voxel depth {_format_voxel(vz)} µm" if vz is not None else "voxel depth not recorded"
+        return f"uncalibrated, {depth}"
+    xy = f"{_format_voxel(vx)} × {_format_voxel(vy)} µm"
+    if not has_z:
+        return xy
+    depth = f"voxel depth {_format_voxel(vz)} µm" if vz is not None else "voxel depth not recorded"
+    return f"{xy}, {depth}"
+
+
+def _format_layer_dims(
+    axes: list[str],
+    shape: tuple[int, ...],
+    base_shape: tuple[int, ...] | None = None,
+) -> str:
+    """Plain-English per-layer dimensions, naming changed axes without a raw tuple."""
+    if not axes or len(axes) != len(shape):
+        return str(shape)
+    by_ax = {ax: int(size) for ax, size in zip(axes, shape, strict=True)}
+    base_ax = (
+        {ax: int(size) for ax, size in zip(axes, base_shape, strict=True)}
+        if base_shape is not None and len(base_shape) == len(axes)
+        else {}
+    )
+    parts: list[str] = []
+    if "X" in by_ax and "Y" in by_ax:
+        xy = f"{by_ax['X']} × {by_ax['Y']} pixels"
+        if base_ax and (base_ax.get("X") != by_ax["X"] or base_ax.get("Y") != by_ax["Y"]):
+            xy += f" (was {base_ax['X']} × {base_ax['Y']})"
+        parts.append(xy)
+    else:
+        for ax in ("X", "Y"):
+            if ax in by_ax:
+                text = f"{ax} {by_ax[ax]}"
+                if base_ax and base_ax.get(ax) != by_ax[ax]:
+                    text += f" (was {base_ax[ax]})"
+                parts.append(text)
+    if "Z" in by_ax:
+        z = by_ax["Z"]
+        text = f"{z} slice{'s' if z != 1 else ''}"
+        if base_ax and base_ax.get("Z") != z:
+            text += f" (was {base_ax['Z']})"
+        parts.append(text)
+    if "T" in by_ax:
+        t = by_ax["T"]
+        parts.append(f"{t} frame{'s' if t != 1 else ''}")
+    if "S" in by_ax:
+        parts.append(f"{by_ax['S']} colour channels")
+    for ax in axes:
+        if ax not in {"X", "Y", "Z", "T", "S"}:
+            parts.append(f"{ax} {by_ax[ax]}")
+    return ", ".join(parts)
+
+
+class _CollapsibleSection(QWidget):
+    """A section collapsed behind a clickable disclosure header."""
+
+    def __init__(self, title: str, parent: QWidget | None = None, *, on_toggle=None) -> None:
+        super().__init__(parent)
+        self._on_toggle = on_toggle
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 2, 0, 2)
+        outer.setSpacing(4)
+
+        self._toggle_button = QToolButton(self)
+        self._toggle_button.setText(title)
+        self._toggle_button.setCheckable(True)
+        self._toggle_button.setChecked(False)
+        self._toggle_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._toggle_button.setArrowType(Qt.ArrowType.RightArrow)
+        self._toggle_button.setAutoRaise(True)
+        self._toggle_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._toggle_button.toggled.connect(self._handle_toggled)
+        outer.addWidget(self._toggle_button)
+
+        self._content = QWidget(self)
+        self._content_layout = QVBoxLayout(self._content)
+        self._content_layout.setContentsMargins(6, 4, 2, 4)
+        self._content.setVisible(False)
+        outer.addWidget(self._content)
+
+    @property
+    def toggle_button(self) -> QToolButton:
+        return self._toggle_button
+
+    @property
+    def content_layout(self) -> QVBoxLayout:
+        return self._content_layout
+
+    def is_expanded(self) -> bool:
+        return self._toggle_button.isChecked()
+
+    def set_expanded(self, expanded: bool) -> None:
+        self._toggle_button.setChecked(bool(expanded))
+
+    def _handle_toggled(self, checked: bool) -> None:
+        self._toggle_button.setArrowType(Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow)
+        self._content.setVisible(checked)
+        if callable(self._on_toggle):
+            self._on_toggle()
 
 
 class _WarningLine(QWidget):
@@ -302,16 +605,15 @@ class _CoordinateChangeFailed(RuntimeError):
         self.layer_name = layer_name
         self.physical = physical
         self.cause = cause
-        self.mode_name = "µm" if physical else "pixel coordinates"
+        self.mode_name = "micrometres" if physical else "pixels"
         super().__init__(f"{layer_name}: {type(cause).__name__}: {cause}")
 
     def sentence(self, group_name: str) -> str:
-        """The one wording both doors use, so they cannot drift into two."""
+        """Plain-English rollback sentence without a Python exception class name."""
         return (
-            f"Switching {group_name} to {self.mode_name} failed on '{self.layer_name}': "
-            f"{type(self.cause).__name__}: {self.cause}. The coordinate mode is applied to the whole "
-            "file at once, so the layers that had already moved were put back and the group is as it "
-            "was."
+            f"Switching {group_name} to {self.mode_name} failed on '{self.layer_name}'. "
+            "Units apply to all layers of this file at once, so the layers that had already "
+            "moved were put back and this file's layers are as they were."
         )
 
 
@@ -333,6 +635,11 @@ class _PlannedLayer(NamedTuple):
     #: Description only, so a script can see where a layer originated.
     position_index: int
     channel_index: int
+    #: How the layer is shown when it is added. The blending is provisional: the
+    #: base of each composite is re-derived once every layer of the press is in.
+    blending: str = "additive"
+    colormap: str = "gray"
+    contrast_limits: tuple[float, float] | None = None
 
 
 class LoadGroup(NamedTuple):
@@ -426,6 +733,8 @@ class ND2ReaderWidget(QWidget):
         self._pending_auto_mode: str | None = None
         self._channel_names: list[str] = []
         self._position_names: list[str] = []
+        self._channel_acquisition: list[dict[str, Any]] = []
+        self._text_info: dict[str, str] = {}
         self._volume_note_shown = False
         self._channel_checkboxes: list[QCheckBox] = []
         self._position_checkboxes: list[QCheckBox] = []
@@ -439,6 +748,10 @@ class ND2ReaderWidget(QWidget):
         #: creates NEW checkboxes and setChecked on a fresh one fires its handler
         #: however thoroughly the old ones were blocked.
         self._hydrating = False
+        #: True when the user clicked a per-file radio on an empty panel before any file
+        #: was loaded, so Open keeps that explicit intent while fresh panels still adopt
+        #: session defaults changed via ``set_use_physical_scale``.
+        self._empty_panel_user_edited = False
         #: True while one Update is adding, swapping and removing. Both listeners on
         #: the viewer's layer list walk every layer, so they are run once at the end
         #: instead of N times for an update that adds N layers.
@@ -455,9 +768,21 @@ class ND2ReaderWidget(QWidget):
 
         self._file_edit = QLineEdit()
         self._axes_label = QLabel("-")
+        self._axes_label.setTextFormat(Qt.TextFormat.PlainText)
         self._axes_label.setWordWrap(True)
         self._voxel_label = QLabel("-")
+        self._voxel_label.setTextFormat(Qt.TextFormat.PlainText)
         self._voxel_label.setWordWrap(True)
+        self._objective_caption = QLabel("Objective:")
+        self._objective_label = QLabel("-")
+        self._objective_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._objective_label.setWordWrap(True)
+        self._objective_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._date_caption = QLabel("Date:")
+        self._date_label = QLabel("-")
+        self._date_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._date_label.setWordWrap(True)
+        self._date_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
         # Settings belong to this widget's viewer, so a second viewer in the same
         # session starts from the shipped default rather than inheriting whatever this
@@ -465,20 +790,20 @@ class ND2ReaderWidget(QWidget):
         self._settings = get_settings(self.viewer)
 
         # How to load: memory strategy. One explicit choice of three.
-        self._memory_auto_radio = QRadioButton("Auto (recommended)")
-        self._memory_lazy_radio = QRadioButton("Lazy (Dask)")
-        self._memory_eager_radio = QRadioButton("Eager")
+        self._memory_auto_radio = QRadioButton("Automatic")
+        self._memory_lazy_radio = QRadioButton("Use virtual stack")
+        self._memory_eager_radio = QRadioButton("Load into memory")
         self._memory_group = QButtonGroup(self)
         for button in (self._memory_auto_radio, self._memory_lazy_radio, self._memory_eager_radio):
             self._memory_group.addButton(button)
         self._memory_auto_radio.setChecked(True)
         self._strategy_label = QLabel("-")
         self._strategy_label.setWordWrap(True)
+        self._strategy_label.setTextFormat(Qt.TextFormat.PlainText)
 
-        # How to load: units. A load-time setting, kept apart from the buttons that
-        # retag layers already in the viewer.
+        # How to load: per-file units, applied on Load or Update.
         self._units_pixels_radio = QRadioButton("Pixels")
-        self._units_physical_radio = QRadioButton("Physical (µm)")
+        self._units_physical_radio = QRadioButton("Calibrated (µm)")
         self._units_group = QButtonGroup(self)
         for button in (self._units_pixels_radio, self._units_physical_radio):
             self._units_group.addButton(button)
@@ -487,32 +812,28 @@ class ND2ReaderWidget(QWidget):
         self._units_label = QLabel("-")
         self._units_label.setWordWrap(True)
 
-        self._untick_blank_button = QPushButton("Untick blank")
+        self._untick_blank_button = QPushButton("Untick Black")
         self._untick_blank_button.setToolTip(
-            "Unticks channels whose WHOLE name is blank or black, compared\n"
-            "without case, and channels the file did not name. Both are what\n"
-            "acquisition software writes for a channel taken with no probe. It\n"
-            "reads names and never pixels, so Nonesuch, Blackout, Background\n"
-            "and Empty are ordinary names and are left ticked. It acts once,\n"
-            "like All and None -- those channels already start unticked when a\n"
-            "file is opened."
+            "Unticks channels whose whole name is Black or blank (ignoring case),\n"
+            "and channels the file did not name. Both are what acquisition software\n"
+            "writes for a channel taken with no probe. It reads names and never\n"
+            "pixels, so Nonesuch, Blackout, Background and Empty stay ticked. It\n"
+            "acts once, like All and None -- those channels already start unticked\n"
+            "when a file is opened."
         )
 
-        # Resampling: one feature, one group, three modes. Off by default -- napari
-        # renders anisotropic volumes correctly once it is given a scale, so
-        # interpolating Z slices that were never acquired buys nothing for viewing. It
-        # is here for downstream tools that require cubic voxels.
+        # Resizing: collapsed behind "Advanced: resize the image" by default.
         self._resample_off_radio = QRadioButton("Off")
-        self._resample_iso_radio = QRadioButton("Isotropic voxels")
-        self._resample_custom_radio = QRadioButton("Custom shape")
+        self._resample_iso_radio = QRadioButton("Isotropic")
+        self._resample_custom_radio = QRadioButton("Custom size")
         self._resample_group = QButtonGroup(self)
         for button in (self._resample_off_radio, self._resample_iso_radio, self._resample_custom_radio):
             self._resample_group.addButton(button)
         self._resample_off_radio.setChecked(True)
         self._resample_iso_radio.setToolTip(
-            "Interpolate the coarser spatial axes up until voxels are cubic.\n"
-            "Needs a voxel size on every spatial axis, and can enlarge the data\n"
-            "considerably: 2 um Z steps against 0.1 um pixels grow Z twentyfold."
+            "Interpolate the coarser spatial axes until voxels are cubic.\n"
+            "Needs a voxel size on every spatial axis, and can make the image\n"
+            "much larger: 2 µm Z steps against 0.1 µm pixels grow Z twentyfold."
         )
 
         self._interp_combo = QComboBox()
@@ -533,24 +854,14 @@ class ND2ReaderWidget(QWidget):
         self._keep_ratio_checkbox = QCheckBox("Keep ratio")
         self._keep_ratio_checkbox.setChecked(True)
 
-        # A two-state control that shows the state and flips it. Deliberately not
-        # exclusive: a mixed selection must be able to light neither, which an
-        # exclusive group cannot express.
-        self._unit_px_button = QPushButton("px")
-        self._unit_um_button = QPushButton("µm")
-        self._unit_group = QButtonGroup(self)
-        self._unit_group.setExclusive(False)
-        for button in (self._unit_px_button, self._unit_um_button):
-            button.setCheckable(True)
-            self._unit_group.addButton(button)
-        self._unit_px_button.setToolTip("Set the selected layers to scale 1, for pixel-perfect labels.")
-        self._unit_um_button.setToolTip("Set the selected layers to their stored physical voxel scale.")
-
-        self._layer_state_label = QLabel("No layers selected.")
+        self._layer_state_label = QLabel("No ND2 layers loaded.")
+        self._layer_state_label.setTextFormat(Qt.TextFormat.PlainText)
         self._layer_state_label.setWordWrap(True)
+        self._layer_state_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
         # The line under Update, saying what it would do before it is pressed.
         self._update_preview_label = QLabel("-")
+        self._update_preview_label.setTextFormat(Qt.TextFormat.PlainText)
         self._update_preview_label.setWordWrap(True)
 
         # Standing conditions, not events. Both appear and disappear with the thing
@@ -617,16 +928,30 @@ class ND2ReaderWidget(QWidget):
                 self._release_viewer_listeners()
                 _suppressed("follow the viewer's layer list, so the annotation warning will not refresh", exc)
 
+            # Built from the viewer, so a dock closed and reopened finds its files
+            # and hydrates from the active row rather than showing an empty panel.
+            current = self._file_list().current
+            if current is not None and current.snapshot:
+                self._show_entry(current)
+            else:
+                self._rebuild_file_rows()
             self._update_layer_state_label()
             self._refresh_annotation_warning()
-            # Built from the viewer, so a dock closed and reopened finds its files.
-            self._rebuild_file_rows()
             # A fresh panel greys Update and says why under it, which is what every
             # other blocked state of this panel does.
             self._refresh_update_button()
         except BaseException:
             self._release_viewer_listeners()
             raise
+        # The display rules follow the VIEWER, not the dock: a drop with the dock
+        # closed still gets its base and its gallery, and a dock closed and reopened
+        # finds them. So this is per viewer, once, and it outlives the panel by
+        # design; the panel only asks to be told when the gallery changes, so the
+        # state line can say so, and lets go of that in closeEvent. Last, and outside
+        # the guard above: it never raises, and a build that failed before this line
+        # has left nothing of the panel's own on the viewer.
+        display.watch(self.viewer)
+        display.add_listener(self.viewer, self._update_layer_state_label)
 
     def _connect_signals(self) -> None:
         """Wire every control, once the whole UI exists.
@@ -642,15 +967,13 @@ class ND2ReaderWidget(QWidget):
         for button in (self._memory_auto_radio, self._memory_lazy_radio, self._memory_eager_radio):
             button.toggled.connect(self._on_strategy_inputs_changed)
         self._file_edit.returnPressed.connect(self._open_typed_path)
-        self._units_physical_radio.toggled.connect(self._on_physical_scale_changed)
+        self._units_physical_radio.toggled.connect(self._on_units_radio_toggled)
         self._untick_blank_button.clicked.connect(self._untick_blank_channels)
         for button in (self._resample_off_radio, self._resample_iso_radio, self._resample_custom_radio):
             button.toggled.connect(self._on_resample_mode_changed)
         self._interp_combo.currentIndexChanged.connect(self._update_result_shape_labels)
         for spin in (self._target_z_spin, self._target_y_spin, self._target_x_spin):
             spin.valueChanged.connect(self._on_manual_target_changed)
-        self._unit_px_button.clicked.connect(lambda: self._apply_scale_to_group(physical=False))
-        self._unit_um_button.clicked.connect(lambda: self._apply_scale_to_group(physical=True))
 
     def _build_ui(self) -> None:
         outer_layout = QVBoxLayout(self)
@@ -671,9 +994,10 @@ class ND2ReaderWidget(QWidget):
         file_layout = QVBoxLayout(file_box)
         path_row = QHBoxLayout()
         open_btn = QPushButton("Open")
-        open_btn.setToolTip("Read the typed path and load it with the default selection.")
+        open_btn.setToolTip("Load the typed path with the first position and every named channel.")
         open_btn.clicked.connect(self._open_typed_path)
-        browse_btn = QPushButton("Browse")
+        browse_btn = QPushButton("Browse...")
+        browse_btn.setToolTip("Choose an ND2 file and show what is in it. Nothing loads until you press Load.")
         browse_btn.clicked.connect(self._browse_file)
         path_row.addWidget(self._file_edit)
         path_row.addWidget(open_btn)
@@ -687,14 +1011,24 @@ class ND2ReaderWidget(QWidget):
 
         meta_box = QGroupBox("What is in it")
         meta_form = QFormLayout(meta_box)
+        meta_form.setHorizontalSpacing(6)
+        # Allow a long caption + field row to wrap onto two lines at narrow dock
+        # widths so Objective and Date never push the panel past PANEL_MIN_WIDTH.
+        meta_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         # The two fields are word-wrapped labels. On macOS a QFormLayout keeps its
         # fields at their size hint by default, and the hint of a wrapped label is the
         # width it last wrapped at, so widening the dock leaves both narrow and one
         # line tall with the rest cut off (napari 0.7.0, 0.8.0, 0.9.0). Letting the
         # fields grow gives the label the row's width, and the row its height.
         meta_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-        meta_form.addRow("Axes:", self._axes_label)
-        meta_form.addRow("Voxel size:", self._voxel_label)
+        meta_form.addRow("Size:", self._axes_label)
+        meta_form.addRow("Pixel size:", self._voxel_label)
+        meta_form.addRow(self._objective_caption, self._objective_label)
+        meta_form.addRow(self._date_caption, self._date_label)
+        self._objective_caption.setVisible(False)
+        self._objective_label.setVisible(False)
+        self._date_caption.setVisible(False)
+        self._date_label.setVisible(False)
         root.addWidget(meta_box)
 
         select_box = QGroupBox("What to load")
@@ -743,23 +1077,36 @@ class ND2ReaderWidget(QWidget):
         how_layout.addWidget(self._units_pixels_radio)
         how_layout.addWidget(self._units_physical_radio)
         how_layout.addWidget(self._units_label)
+        how_layout.addWidget(self._layer_state_label)
         root.addWidget(how_box)
+        root.addWidget(self._annotation_warning)
 
-        self._resample_box = QGroupBox("Resample on load")
-        resample_layout = QVBoxLayout(self._resample_box)
+        self._resample_box = _CollapsibleSection(
+            "Advanced: resize the image",
+            self,
+            on_toggle=self._refresh_panel_size,
+        )
+        resample_layout = self._resample_box.content_layout
+        self._resample_note_label = QLabel(
+            "The stack is already shown with its true Z spacing; nothing here is needed "
+            "to view it in 2D or as a 3D maximum projection. Resize only when another "
+            "program or 3D shading mode needs a different image size."
+        )
+        self._resample_note_label.setWordWrap(True)
+        resample_layout.addWidget(self._resample_note_label)
         for button in (self._resample_off_radio, self._resample_iso_radio, self._resample_custom_radio):
             resample_layout.addWidget(button)
         resample_form = QFormLayout()
-        # The same policy as the metadata form above, for the same reason: the result
-        # line wraps. The spin boxes keep their maximum width.
+        # WrapAllRows puts captions above the spinboxes so expanding this section
+        # never widens a narrow dock past PANEL_MIN_WIDTH on macOS/Cocoa or Linux.
         resample_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        resample_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
         resample_form.addRow("Interpolation:", self._interp_combo)
-        # One target per row. Three side by side is more compact and does not fit
-        # a 300 px dock, which is the width that matters.
+        # One target per row in Fiji's Image > Adjust > Size naming.
         for caption, spin in (
-            ("Target Z:", self._target_z_spin),
-            ("Target Y:", self._target_y_spin),
-            ("Target X:", self._target_x_spin),
+            ("Depth (images):", self._target_z_spin),
+            ("Height (pixels):", self._target_y_spin),
+            ("Width (pixels):", self._target_x_spin),
         ):
             resample_form.addRow(caption, spin)
         resample_form.addRow("", self._keep_ratio_checkbox)
@@ -767,34 +1114,16 @@ class ND2ReaderWidget(QWidget):
         resample_layout.addLayout(resample_form)
         root.addWidget(self._resample_box)
 
-        # Display options for layers ALREADY in the viewer, above the Update button
-        # rather than below it: underneath, px | µm reads as part of what the button is
-        # about to do, when it has no bearing on the next load. The Units radios in
-        # "How to load" are the ones that do.
-        layers_box = QGroupBox("Already-loaded layers")
-        layers_layout = QVBoxLayout(layers_box)
-        # Above the control it is about, so it is read before the button is pressed.
-        layers_layout.addWidget(self._annotation_warning)
-        unit_row = QHBoxLayout()
-        unit_row.addWidget(QLabel("Units"))
-        unit_row.addWidget(self._unit_px_button)
-        unit_row.addWidget(self._unit_um_button)
-        unit_row.addStretch(1)
-        layers_layout.addLayout(unit_row)
-        layers_layout.addWidget(self._layer_state_label)
-        root.addWidget(layers_box)
-
         root.addWidget(self._summary_label)
         root.addWidget(self._volume_warning)
 
-        # Update rather than Load. It works as a difference: what is deselected goes,
-        # what is newly selected arrives, and what is still selected is left completely
-        # alone. Pressing it twice in a row does nothing the second time.
-        self._update_button = QPushButton("Update")
+        # Reads "Load" while nothing of the shown file is in the viewer, and "Update"
+        # once any of its layers are loaded.
+        self._update_button = QPushButton("Load")
         self._update_button.setToolTip(
-            "Make the viewer match this selection. Layers that stay selected are\n"
-            "not reloaded and not touched, so their contrast, colormap and\n"
-            "position in the list survive."
+            "Load this selection, or update the viewer to match it.\n"
+            "Layers that stay selected are not reloaded and not touched,\n"
+            "so their contrast, LUT (colormap) and place in the list survive."
         )
         self._update_button.clicked.connect(self._update_into_napari)
         root.addWidget(self._update_button)
@@ -819,6 +1148,7 @@ class ND2ReaderWidget(QWidget):
             self._memory_eager_radio,
             self._units_pixels_radio,
             self._units_physical_radio,
+            self._resample_box.toggle_button,
             self._resample_off_radio,
             self._resample_iso_radio,
             self._resample_custom_radio,
@@ -828,8 +1158,6 @@ class ND2ReaderWidget(QWidget):
             self._target_x_spin,
             self._keep_ratio_checkbox,
             self._update_button,
-            self._unit_px_button,
-            self._unit_um_button,
         ]
         for earlier, later in pairwise(tab_order):
             QWidget.setTabOrder(earlier, later)
@@ -1011,6 +1339,8 @@ class ND2ReaderWidget(QWidget):
             with contextlib.suppress(Exception):
                 self._selection_events.disconnect(self._update_layer_state_label)
             self._selection_events = None
+        with contextlib.suppress(Exception):
+            display.remove_listener(self.viewer, self._update_layer_state_label)
         if self._layer_list_events is not None:
             for signal in ("inserted", "removed"):
                 for callback in (self._refresh_annotation_warning, self._refresh_update_button):
@@ -1053,13 +1383,13 @@ class ND2ReaderWidget(QWidget):
             label = listing.label(entry)
             choose = _ElidingButton(label)
             choose.setCheckable(True)
-            choose.setChecked(entry is current)
+            choose.setChecked(entry is current and entry.path == self._path)
             choose.setToolTip(
                 f"{entry.path}\n\n"
                 + (
                     "Its layers are in the viewer."
                     if loaded
-                    else "Its layers are not in the viewer. Press Update to load them again."
+                    else "Nothing of it is in the viewer. Press Load to load it."
                 )
                 + (
                     f"\n\nOpen number {entry.occurrence} of this file. Each open has its own layers "
@@ -1103,6 +1433,17 @@ class ND2ReaderWidget(QWidget):
             "is_rgb": bool(snapshot.get("is_rgb", False)),
             "channel_names": list(snapshot.get("channel_names") or []),
             "position_names": list(snapshot.get("position_names") or []),
+            "channel_emission_nm": list(snapshot.get("channel_emission_nm") or []),
+            "channel_colors": [
+                None if color is None else tuple(int(value) for value in color)
+                for color in (snapshot.get("channel_colors") or [])
+            ],
+            "channel_acquisition": [
+                {**entry, "modality": list(entry.get("modality") or [])}
+                for entry in (snapshot.get("channel_acquisition") or [])
+                if isinstance(entry, dict)
+            ],
+            "text_info": dict(snapshot.get("text_info") or {}),
         }
 
     def _every_control(self) -> list:
@@ -1122,8 +1463,6 @@ class ND2ReaderWidget(QWidget):
             self._target_y_spin,
             self._target_x_spin,
             self._keep_ratio_checkbox,
-            self._unit_px_button,
-            self._unit_um_button,
             *self._channel_checkboxes,
             *self._position_checkboxes,
         ]
@@ -1135,9 +1474,8 @@ class ND2ReaderWidget(QWidget):
         does get through, and it is the only thing that can cover the tick lists,
         because they are rebuilt here and a checkbox that did not exist a moment ago
         cannot have been blocked in advance. The blockers stop the handlers that do not
-        consult the flag: putting a remembered selection back sets the units radio,
-        whose handler writes the viewer's settings, so without them showing a file
-        quietly rewrites a setting for it.
+        consult the flag from triggering redundant UI refreshes while a remembered
+        selection is put back into the controls.
         """
         listing = self._file_list()
         # What is ticked right now belongs to the row being left, so that switching
@@ -1147,6 +1485,7 @@ class ND2ReaderWidget(QWidget):
         leaving = listing.current
         if leaving is not None and leaving is not entry and leaving.path == self._path:
             leaving.selection = self._selection_now()
+            leaving.lazy_failure = self._lazy_failure
         if not listing.select(entry):
             return
         self._hydrating = True
@@ -1156,6 +1495,7 @@ class ND2ReaderWidget(QWidget):
                 **self._state_from_snapshot(entry.snapshot),
                 ticked=tuple(entry.selection.channels),
             )
+            self._lazy_failure = entry.lazy_failure
             self._file_edit.setText(entry.path)
             self._apply_selection(entry.selection)
         except Exception as exc:
@@ -1165,6 +1505,7 @@ class ND2ReaderWidget(QWidget):
             self._hydrating = False
         self._update_result_shape_labels()
         self._rebuild_file_rows()
+        self._update_layer_state_label()
 
     def _apply_selection(self, selection: Selection) -> None:
         """Put an entry's remembered selection back on the controls."""
@@ -1179,12 +1520,12 @@ class ND2ReaderWidget(QWidget):
         {"isotropic": self._resample_iso_radio, "custom": self._resample_custom_radio}.get(
             selection.resample, self._resample_off_radio
         ).setChecked(True)
+        self._keep_ratio_checkbox.setChecked(bool(selection.keep_ratio))
         for spin, value in zip(
             (self._target_z_spin, self._target_y_spin, self._target_x_spin), selection.targets, strict=False
         ):
             spin.setValue(max(spin.minimum(), int(value)))
         self._interp_combo.setCurrentText(selection.interpolation)
-        self._keep_ratio_checkbox.setChecked(bool(selection.keep_ratio))
 
     def _forget_entry(self, entry: FileEntry) -> None:
         """Take a file out of the list, and ask what to do with its layers.
@@ -1226,6 +1567,7 @@ class ND2ReaderWidget(QWidget):
             remaining = listing.current
             if remaining is None:
                 self._forget_file()
+                self._reset_per_file_controls(physical=self._settings.use_physical_scale)
             else:
                 self._show_entry(remaining)
         self._rebuild_file_rows()
@@ -1272,8 +1614,10 @@ class ND2ReaderWidget(QWidget):
             target = absolute_path(draft)
         except (OSError, RuntimeError, ValueError) as exc:
             # expanduser raises RuntimeError for a "~user" with no home, and
-            # resolve raises ValueError for an embedded null byte.
-            self._notify(f"'{draft}' is not a usable path: {type(exc).__name__}: {exc}")
+            # resolve raises ValueError for an embedded null byte. Keep the
+            # Python exception class for the log.
+            _suppressed(f"resolve typed path '{draft}'", exc, expected=True)
+            self._notify(f"'{draft}' is not a usable path.")
             return
 
         problem = self._path_problem(target)
@@ -1291,8 +1635,23 @@ class ND2ReaderWidget(QWidget):
             return
 
         # Nothing above this line has changed anything. Everything below it has.
+        had_file = bool(self._path)
+        leaving = self._file_list().current
+        if leaving is not None and leaving.path == self._path:
+            leaving.selection = self._selection_now()
+            leaving.lazy_failure = self._lazy_failure
+        same_unloaded = (
+            had_file
+            and target == self._path
+            and (leaving is None or leaving.path != self._path or not leaving.is_loaded(self.viewer))
+        )
+        should_reset = (had_file and not same_unloaded) or (not had_file and not self._empty_panel_user_edited)
+        if should_reset:
+            self._reset_per_file_controls(physical=self._settings.use_physical_scale)
         self._forget_file()
+        self._empty_panel_user_edited = False
         self._adopt_file(**state)
+        self._update_result_shape_labels()
         self._file_edit.setText(self._path)
         self._load_into_napari()
 
@@ -1343,7 +1702,37 @@ class ND2ReaderWidget(QWidget):
             # null byte. Both would otherwise leave this method as a traceback naming
             # no file, which is what it exists to prevent.
             _suppressed(f"resolve '{path}' to an absolute path", exc, expected=True)
+
+        # Browsing a path that is already open and unchanged on disk switches
+        # to that file's row (and its remembered units/ticks) instead of
+        # re-describing it under the previous row's radio and stale highlight.
+        listing = self._file_list()
+        existing = listing.find(path)
+        if existing is not None and existing.snapshot.get("sizes"):
+            disk_stamp = stamp_file(path)
+            if existing.snapshot.get("stamp") == disk_stamp:
+                self._show_entry(existing)
+                return
+
+        had_file = bool(self._path)
+        leaving = listing.current
+        if leaving is not None and leaving.path == self._path:
+            leaving.selection = self._selection_now()
+            leaving.lazy_failure = self._lazy_failure
+        same_unloaded = (
+            had_file
+            and path == self._path
+            and (leaving is None or leaving.path != self._path or not leaving.is_loaded(self.viewer))
+        )
+        should_reset = (had_file and not same_unloaded) or (not had_file and not self._empty_panel_user_edited)
+
         self._file_edit.setText(path)
+        # Reset per-file controls BEFORE clearing file state so a failed Browse never
+        # leaves the previous file's Lazy verdict or disabled Resize box behind, while
+        # still adopting session defaults updated via set_use_physical_scale when no
+        # radio was clicked on an empty panel.
+        if should_reset:
+            self._reset_per_file_controls(physical=self._settings.use_physical_scale)
         # Cleared before the read, not after it. _read_metadata assigns its state only
         # once every read has succeeded, so without this a file that fails partway
         # leaves the previous file's path, sizes, axes, voxel size, names and ticked
@@ -1360,6 +1749,11 @@ class ND2ReaderWidget(QWidget):
             self._notify(str(exc))
         except Exception as exc:
             self._notify(_describe_file_error(path, exc))
+        else:
+            self._empty_panel_user_edited = False
+            self._update_result_shape_labels()
+        self._rebuild_file_rows()
+        self._refresh_update_button()
 
     def _forget_file(self) -> None:
         """Drop everything that describes one file, back to the no-file state.
@@ -1379,20 +1773,26 @@ class ND2ReaderWidget(QWidget):
         self._file_is_rgb = False
         self._channel_names = []
         self._position_names = []
+        self._channel_emission_nm = []
+        self._channel_colors = []
+        self._channel_acquisition = []
+        self._text_info = {}
+        self._colormaps = []
         # Said once for this file, so it belongs to the file too.
         self._volume_note_shown = False
 
         self._axes_label.setText("-")
         self._voxel_label.setText("-")
+        self._set_meta_row(self._objective_caption, self._objective_label, "")
+        self._set_meta_row(self._date_caption, self._date_label, "")
         self._resample_warning_label.setText("")
         # The custom-shape targets are written by a helper _read_metadata calls, not by
         # _read_metadata itself, so they have to be reset by name here or they keep the
         # forgotten file's Z, Y and X.
         for spin in (self._target_z_spin, self._target_y_spin, self._target_x_spin):
-            spin.blockSignals(True)
-            spin.setValue(1)
-            spin.setEnabled(False)
-            spin.blockSignals(False)
+            with QSignalBlocker(spin):
+                spin.setValue(1)
+                spin.setEnabled(False)
         self._rebuild_position_checkboxes()
         self._rebuild_channel_checkboxes()
         self._update_result_shape_labels()
@@ -1422,10 +1822,14 @@ class ND2ReaderWidget(QWidget):
             sizes = dict(nd2_file.sizes)
             axes = list(sizes.keys())
             metadata = nd2_file.metadata
+            experiment = _safe_experiment(nd2_file)
+            text_info = _safe_text_info(nd2_file)
             voxel_um = _safe_voxel_sizes_um(nd2_file)
             attributes = nd2_file.attributes
             is_legacy = bool(getattr(nd2_file, "is_legacy", False))
             file_is_rgb = bool(getattr(nd2_file, "is_rgb", False))
+            c_count = int(sizes.get("C", 1))
+            channel_acquisition = _safe_channel_acquisition(metadata, c_count, handle=nd2_file)
             # What a lazy layer costs per displayed plane comes from the file's real
             # chunking, not from an assumption: nd2 chunks a whole frame, which for a
             # multi-channel file is every channel at once. Building the graph decodes
@@ -1447,10 +1851,10 @@ class ND2ReaderWidget(QWidget):
         if is_legacy and not imagecodecs_available():
             self._notify(f"'{Path(path).name}': {_LEGACY_HINT}")
 
-        c_count = int(sizes.get("C", 1))
         p_count = int(sizes.get("P", 1))
         channel_names = _safe_channel_names(metadata, c_count)
-        position_names = _safe_position_names(metadata, p_count)
+        position_names = _safe_position_names(metadata, p_count, experiment=experiment)
+        channel_emission_nm, channel_colors = _safe_channel_spectra(metadata, c_count)
 
         return {
             "path": path,
@@ -1463,7 +1867,45 @@ class ND2ReaderWidget(QWidget):
             "is_rgb": file_is_rgb,
             "channel_names": channel_names,
             "position_names": position_names,
+            "channel_emission_nm": channel_emission_nm,
+            "channel_colors": channel_colors,
+            "channel_acquisition": channel_acquisition,
+            "text_info": text_info,
         }
+
+    def _elide_wide_tokens(self, text: str, budget: int, *, metrics: QFontMetrics | None = None) -> str:
+        """Elide only unbreakable whitespace-delimited tokens wider than *budget*."""
+        fm = metrics if metrics is not None else self.fontMetrics()
+        parts = re.split(r"(\s+)", text)
+        changed = False
+        for i, part in enumerate(parts):
+            if part and not part.isspace() and fm.horizontalAdvance(part) > budget:
+                parts[i] = _elide_middle(fm, part, budget)
+                changed = True
+        return "".join(parts) if changed else text
+
+    def _set_state_label_text(self, full_text: str) -> None:
+        """Update the state line, eliding over-wide unbreakable tokens while keeping the full text in tooltip."""
+        budget = max(120, self.PANEL_MIN_WIDTH - 95)
+        shown = self._elide_wide_tokens(full_text, budget, metrics=self._layer_state_label.fontMetrics())
+        self._layer_state_label.setText(shown)
+        self._layer_state_label.setToolTip(full_text if shown != full_text else "")
+
+    def _set_meta_row(self, caption: QLabel, label: QLabel, text: str) -> None:
+        """Show or hide an optional row in 'What is in it', keeping long tokens inside the dock width."""
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            caption.setVisible(False)
+            label.setVisible(False)
+            label.setText("-")
+            label.setToolTip("")
+            return
+        budget = max(120, self.PANEL_MIN_WIDTH - 90)
+        display_text = self._elide_wide_tokens(cleaned, budget, metrics=label.fontMetrics())
+        label.setText(display_text)
+        label.setToolTip(cleaned if display_text != cleaned else "")
+        caption.setVisible(True)
+        label.setVisible(True)
 
     def _adopt_file(
         self,
@@ -1479,6 +1921,10 @@ class ND2ReaderWidget(QWidget):
         channel_names: list[str],
         position_names: list[str],
         ticked: tuple[int, ...] | None = None,
+        channel_emission_nm: list | None = None,
+        channel_colors: list | None = None,
+        channel_acquisition: list | None = None,
+        text_info: dict[str, str] | None = None,
     ) -> None:
         """Describe one file in the panel, from facts somebody else has read.
 
@@ -1498,17 +1944,28 @@ class ND2ReaderWidget(QWidget):
         self._file_is_rgb = bool(is_rgb)
         self._channel_names = list(channel_names)
         self._position_names = list(position_names)
+        self._channel_emission_nm = list(channel_emission_nm or [])
+        self._channel_colors = list(channel_colors or [])
+        self._channel_acquisition = [
+            {**entry, "modality": list(entry.get("modality") or [])}
+            for entry in (channel_acquisition or [])
+            if isinstance(entry, dict)
+        ]
+        self._text_info = dict(text_info or {})
+        # Decided from the file's WHOLE channel set, once, so a channel added back
+        # through Update comes in the colour it had, whatever else is ticked.
+        self._colormaps = channel_colormaps(self._channel_names, self._channel_emission_nm, self._channel_colors)
 
-        # One line, the file's own axis order, nothing padded in: a 512x512 image is not
-        # (512, 512, 1, 1, 1). The channel and position names are not repeated here --
-        # the tick lists below carry them.
-        self._axes_label.setText(
-            " · ".join(f"{ax} {self._sizes[ax]}" for ax in self._axes) + f"    {np.dtype(self._dtype).name}"
-        )
-        self._voxel_label.setText(
-            f"{_format_voxel(self._voxel_um.get('X'))} × {_format_voxel(self._voxel_um.get('Y'))} × "
-            f"{_format_voxel(self._voxel_um.get('Z'))} µm  (X × Y × Z)"
-        )
+        # Plain-English image dimensions and pixel size.
+        self._axes_label.setText(_format_size_line(self._axes, self._sizes, self._dtype, is_rgb=self._rgb_ready()))
+        self._voxel_label.setText(_format_pixel_size_line(self._voxel_um, self._axes))
+        objectives: list[str] = []
+        for entry in self._channel_acquisition:
+            obj = str(entry.get("objective_name") or "").strip()
+            if obj and obj not in objectives:
+                objectives.append(obj)
+        self._set_meta_row(self._objective_caption, self._objective_label, ", ".join(objectives))
+        self._set_meta_row(self._date_caption, self._date_label, str(self._text_info.get("date") or ""))
 
         self._rebuild_position_checkboxes()
         self._rebuild_channel_checkboxes(ticked=ticked)
@@ -1534,6 +1991,12 @@ class ND2ReaderWidget(QWidget):
         """
         try:
             self._forget_file()
+            # PIXELS, Auto memory, and Resize Off, because that is what the drop built:
+            # `_reader.py` writes `coordinate_mode="pixel"` and a scale of all ones for
+            # every layer it returns. Reset BEFORE `_adopt_file` so manual target spins
+            # seed from the dropped file's native shape rather than a previous file's
+            # Isotropic radio, while keeping the viewer's session default untouched.
+            self._reset_per_file_controls(physical=False)
             # Ticked to match what was actually loaded, whatever that was. Prefill
             # describes a load that has already happened and does not propose a
             # different one, so the first Update after a drop finds no difference.
@@ -1544,14 +2007,7 @@ class ND2ReaderWidget(QWidget):
                 ticked=None if loaded is None else tuple(int(index) for index in loaded),
             )
             self._file_edit.setText(self._path)
-            # PIXELS, because that is what the drop built: `_reader.py` writes
-            # `coordinate_mode="pixel"` and a scale of all ones for every layer it
-            # returns, and it is the only thing that reads a dropped file. The units
-            # control is per VIEWER, so without this it keeps whatever an earlier file
-            # left it at and the panel offers to rescale a drop that needs nothing. The
-            # row keeps its own units, so switching back to an earlier file's row still
-            # shows it in microns.
-            self._put_units_control(False)
+            self._update_result_shape_labels()
             self._rebuild_file_rows()
             self._say_which_channels_were_skipped(snapshot)
             # LAST. Everything above -- the ticks, the file, the units control --
@@ -1693,84 +2149,71 @@ class ND2ReaderWidget(QWidget):
 
         if failure:
             # to_dask() has already been tried on this file and raised, so there is no
-            # lazy mode left to resolve to whatever the radios say. Eager is the only
-            # remaining way to read it, and the load asks before spending the memory
-            # rather than reporting it afterwards.
+            # virtual stack mode left to resolve to whatever the radios say.
             free_text = "free memory unknown" if free is None else f"{self._format_bytes(free)} free"
             return made(
                 "eager",
-                f"Eager: {self._format_bytes(eager)} into RAM ({free_text}). "
-                f"This file cannot be read lazily: {failure}",
+                f"Load into memory: {self._format_bytes(eager)} ({free_text}). "
+                f"This file cannot be opened as a virtual stack: {failure}",
             )
 
         if self._memory_lazy_radio.isChecked():
-            # Scaled by the POSITION count and not by the layer count, which are
-            # different numbers whenever more than one channel is ticked. nd2 chunks a
-            # whole frame across every channel, so the per-channel layers of one
-            # position share the read, while a second position is a different index
-            # into the chunk grid and reads its own.
             opening = (
-                f"Lazy (Dask): {self._format_bytes(insert)} read to load "
+                f"Virtual stack: {self._format_bytes(insert)} read to open "
                 f"{layers} layer{'s' if layers != 1 else ''}, then "
-                f"{self._format_bytes(plane)} each time the displayed plane changes."
+                f"{self._format_bytes(plane)} per plane shown."
             )
             in_3d, said_eager = self._in_3d_sentence(stack, layers, eager)
-            tail = "" if said_eager else f" Eager would need {self._format_bytes(eager)}."
+            tail = "" if said_eager else f" Loading into memory would take {self._format_bytes(eager)}."
             return made("lazy", f"{opening}{in_3d}{tail}")
         if self._memory_eager_radio.isChecked():
             if free is None:
-                # No claim about fitting, because nothing here knows whether it does.
-                # Eager was asked for explicitly and still happens.
-                return made("eager", f"Eager: {self._format_bytes(eager)} into RAM (free memory unknown).")
+                return made("eager", f"Load into memory: {self._format_bytes(eager)} (free memory unknown).")
             over = " -- more than is free" if eager > free else ""
             return made(
                 "eager",
-                f"Eager: {self._format_bytes(eager)} into RAM ({self._format_bytes(free)} free){over}.",
+                f"Load into memory: {self._format_bytes(eager)} ({self._format_bytes(free)} free){over}.",
             )
 
-        # Auto. A resample first, because it is the one thing lazy cannot do at all:
-        # asking for one is how a user tells Auto that this load has to be eager.
-        # Resolving lazy here would drop the resample and record it in the recipe
-        # anyway, leaving a difference that never closes.
+        # Automatic. Resizing first, because a virtual stack is not resized.
         if self._resample_asked():
             free_text = "free memory unknown" if free is None else f"{self._format_bytes(free)} free"
             return made(
                 "eager",
-                f"Auto: eager, because a resample is only applied to an eager read. "
-                f"{self._format_bytes(eager)} into RAM ({free_text}).",
+                "Automatic will load into memory, because resizing needs the whole stack in memory. "
+                f"{self._format_bytes(eager)} ({free_text}).",
             )
         settled = self._auto_already_answered(eager, free)
         if settled:
-            # Auto is one decision per load, not one per press. Its rule compares the
-            # size of the SELECTION against free memory, so unticking a position moves
-            # the answer and would rebuild every layer that survived the untick.
+            what = "a virtual stack" if settled == "lazy" else "everything in memory"
             return made(
                 settled,
-                f"Auto: {settled}, the answer it gave when these layers were loaded. "
-                f"{self._format_bytes(eager)} eager, choose Lazy or Eager to change it.",
+                f"Automatic keeps what it chose when these layers were loaded: {what}. "
+                "Choose Use virtual stack or Load into memory to change it.",
             )
-        # Size next, because running out of memory is the failure that cannot be
-        # undone. A time axis is an additional reason, not the rule.
         if free is None:
-            # Auto exists to answer "does an eager load fit?". With no reading of free
-            # memory that question has no answer, and lazy is the choice that cannot
-            # exhaust a machine whose limits are unknown.
             return made(
                 "lazy",
-                f"Auto: lazy (Dask), because free memory unknown. Eager would need {self._format_bytes(eager)}.",
+                "Automatic will use a virtual stack because free memory could not be read. "
+                f"Loading into memory would take {self._format_bytes(eager)}.",
             )
         if eager > 0.5 * free:
             return made(
                 "lazy",
-                f"Auto: lazy (Dask). Eager would need {self._format_bytes(eager)} of {self._format_bytes(free)} free.",
+                f"Automatic will use a virtual stack. Loading it into memory would take "
+                f"{self._format_bytes(eager)} of the {self._format_bytes(free)} free.",
             )
         t_count = int(self._sizes.get("T", 1))
         if "T" in self._axes and t_count > 1:
             return made(
                 "lazy",
-                f"Auto: lazy (Dask) because of the T axis. Eager would need {self._format_bytes(eager)}.",
+                "Automatic will use a virtual stack because this is a time series. "
+                f"Loading it into memory would take {self._format_bytes(eager)}.",
             )
-        return made("eager", f"Eager: {self._format_bytes(eager)} into RAM ({self._format_bytes(free)} free).")
+        return made(
+            "eager",
+            f"Automatic will load into memory: {self._format_bytes(eager)} ({self._format_bytes(free)} free).",
+        )
 
     def _stacks_are_one_volume(self) -> bool:
         """Whether every stack the selection produces is a channel of one volume.
@@ -1809,12 +2252,12 @@ class ND2ReaderWidget(QWidget):
         if not stack:
             return "", False
         if not self._stacks_are_one_volume():
-            return f" 3D holds {self._format_bytes(stack)} per stack.", False
+            return f" The 3D view reads {self._format_bytes(stack)} per stack.", False
         total = stack * layers
         pulls = "the whole stack" if layers == 1 else f"all {layers} stacks"
         if total == eager:
-            return f" 3D holds {pulls}: {self._format_bytes(total)}, the same as eager.", True
-        return f" 3D holds {pulls}: {self._format_bytes(total)}.", False
+            return f" The 3D view reads {pulls}: {self._format_bytes(total)}, the same as loading into memory.", True
+        return f" The 3D view reads {pulls}: {self._format_bytes(total)}.", False
 
     def _layer_count(self) -> int:
         """How many layers the current selection produces."""
@@ -1924,12 +2367,16 @@ class ND2ReaderWidget(QWidget):
         """
         if not checked:
             return
+        if not self._path and not self._hydrating:
+            self._empty_panel_user_edited = True
         self._update_result_shape_labels()
 
     def _on_resample_mode_changed(self, checked: bool = True) -> None:
         """The resampling radios, once per change, for the same reason as above."""
         if not checked:
             return
+        if not self._path and not self._hydrating:
+            self._empty_panel_user_edited = True
         self._update_result_shape_labels()
 
     def _sync_resampling_enabled(self, mode: str) -> None:
@@ -1951,39 +2398,49 @@ class ND2ReaderWidget(QWidget):
             return
         refused = mode == "lazy" and not self._memory_auto_radio.isChecked()
         self._resample_box.setEnabled(not refused)
-        self._resample_box.setToolTip("Resampling applies to eager loads only." if refused else "")
+        self._resample_box.setToolTip("Resizing needs the stack in memory." if refused else "")
 
-    def _put_units_control(self, physical: bool) -> None:
-        """Move the radio and the per-viewer setting together, saying nothing.
+    def _reset_per_file_controls(self, *, physical: bool) -> None:
+        """Reset per-file Memory, Resize and Units controls to defaults without firing handlers."""
+        controls = (
+            self._memory_auto_radio,
+            self._memory_lazy_radio,
+            self._memory_eager_radio,
+            self._resample_off_radio,
+            self._resample_iso_radio,
+            self._resample_custom_radio,
+            self._interp_combo,
+            self._keep_ratio_checkbox,
+        )
+        blocked = [(ctrl, ctrl.blockSignals(True)) for ctrl in controls]
+        try:
+            self._memory_auto_radio.setChecked(True)
+            self._resample_off_radio.setChecked(True)
+            self._interp_combo.setCurrentText("Linear")
+            self._keep_ratio_checkbox.setChecked(True)
+        finally:
+            for ctrl, was in blocked:
+                ctrl.blockSignals(was)
+        if self._resample_box is not None:
+            self._resample_box.set_expanded(False)
+        self._empty_panel_user_edited = False
+        self._set_units_radio(physical)
 
-        The visible control must never show a state that was not applied. A physical
-        radio left lit after a load that went ahead in pixels is a panel describing
-        layers that do not exist.
-
-        Signals are blocked around the change: the handler this would otherwise fire
-        re-reads the radios and rewrites the labels, in the middle of a load that is
-        still deciding what those labels should say.
+    def _set_units_radio(self, physical: bool, *, sync_row: bool = False) -> None:
+        """Move the Units radios without firing their toggled handler.
 
         BOTH RADIOS ARE BLOCKED BEFORE EITHER IS SET. They are one exclusive
         ``QButtonGroup``, so checking the first unchecks the second, and blocking them
         one at a time leaves the second live when it does -- which runs
         ``_update_result_shape_labels`` from inside a half-hydrated prefill.
 
-        The setting moves with the radio because ``_selection_now`` reads the radio
-        while ``_prepare_selection`` reads the setting, so one of them left behind is a
-        panel and a press disagreeing about the same question.
-
-        AND SO DOES THE ROW, the third place the answer is kept. ``_apply_update``
-        writes ``entry.selection = self._selection_now()`` from the radio BEFORE the
-        plan is computed, so a press that is then refused has already recorded the mode
-        it asked for; ``_show_entry`` puts a row's units back on the radio, so a row
-        left saying ``physical`` re-lights µm over pixel layers on the way back and
-        offers the same refused transform again.
+        Never mutates the viewer's session default: units choices and refusal
+        rollbacks are strictly per-file.
         """
-        self._settings.use_physical_scale = physical
-        entry = self._entry()
-        if entry is not None:
-            entry.selection = replace(entry.selection, units="physical" if physical else "pixel")
+        if sync_row:
+            entry = self._entry()
+            if entry is not None:
+                entry.selection = replace(entry.selection, units="physical" if physical else "pixel")
         wanted = self._units_physical_radio if physical else self._units_pixels_radio
         radios = (self._units_pixels_radio, self._units_physical_radio)
         blocked = [(radio, radio.blockSignals(True)) for radio in radios]
@@ -1995,22 +2452,17 @@ class ND2ReaderWidget(QWidget):
                 radio.blockSignals(was)
         self._update_units_label()
 
-    def _snap_units_to(self, physical: bool, reason: str) -> None:
-        """Put the units control back to what was really applied, and say why.
-
-        Both directions, because both refusals exist. A group already in microns whose
-        switch to pixels is refused must be left showing microns, or the panel is
-        describing layers that do not exist in the other direction.
-        """
-        self._put_units_control(physical)
+    def _snap_units_back(self, physical: bool, reason: str) -> None:
+        """Put the Units radio and row back to what was really applied, and say why."""
+        self._set_units_radio(physical, sync_row=True)
         self._notify(reason)
 
-    def _snap_units_to_pixels(self, reason: str) -> None:
-        """The pixel direction of :meth:`_snap_units_to`, which is the load path's."""
-        self._snap_units_to(False, reason)
-
-    def _on_physical_scale_changed(self) -> None:
-        self._settings.use_physical_scale = self._units_physical_radio.isChecked()
+    def _on_units_radio_toggled(self) -> None:
+        """Update labels for this file's units choice without touching the session default."""
+        if self._hydrating:
+            return
+        if not self._path:
+            self._empty_panel_user_edited = True
         self._update_result_shape_labels()
 
     def _plugin_layers(self) -> list:
@@ -2026,7 +2478,7 @@ class ND2ReaderWidget(QWidget):
         return [layer for layer in self._all_layers() if registry.owns(self.viewer, layer)]
 
     def _resolve_load_group(self) -> LoadGroup:
-        """Which Load the units control is currently talking about.
+        """Which Load the state line is currently talking about.
 
         In order: the active layer's group, then any selected layer's group, then --
         only when nothing at all is selected -- the most recent group in the viewer.
@@ -2034,8 +2486,7 @@ class ND2ReaderWidget(QWidget):
         so the two panels agree about the subject.
 
         A selection holding only foreign layers resolves to nothing rather than falling
-        through to the most recent group, so clicking a labels layer cannot retag
-        fifteen images.
+        through to the most recent group.
         """
         ours = self._plugin_layers()
         if not ours:
@@ -2064,111 +2515,7 @@ class ND2ReaderWidget(QWidget):
         group = registry.layers_of(self.viewer, load_id)
         return LoadGroup("ok", group, _group_source_name(group))
 
-    def _apply_scale_to_group(self, physical: bool) -> None:
-        """Slot boundary for the px and µm buttons. Nothing may escape from here.
-
-        The same contract as Load and Update. An exception from a layer setter unwinding
-        through Qt aborts the process, and inside napari the same press reaches the
-        notification excepthook and becomes a traceback naming no file. The preflight
-        below closes the routes that are foreseeable; this closes the class.
-
-        Refuses to run while the panel is being hydrated. This one acts on layers the
-        moment it is called, so of everything on the panel it is the one that would do
-        real damage if a stray signal reached it while a different file was shown.
-        """
-        if self._hydrating:
-            return
-        try:
-            self._apply_scale_to_group_now(physical)
-        except Exception as exc:
-            where = "µm" if physical else "pixel coordinates"
-            self._notify(
-                f"Switching to {where} failed: {type(exc).__name__}: {exc}. Some layers of the group "
-                "may have moved and others not, so check the layer scales before measuring anything."
-            )
-            _suppressed(f"set the group to {where}", exc)
-            self._update_layer_state_label()
-
-    def _apply_scale_to_group_now(self, physical: bool) -> None:
-        """Flip a whole load group between microns and pixels, without reloading.
-
-        Sets each layer's scale to its stored physical voxel size (``physical=True``)
-        or to ``(1, 1, 1)`` (``physical=False``), and keeps the 2D/3D hook's
-        ``base_scale`` in sync so a later display-mode toggle does not revert it.
-
-        The unit of action is the group, not the selection. One file loaded as fifteen
-        layers is a single overlay, and flipping the four the user happened to have
-        selected would pull them off the other eleven.
-
-        A layer whose ``physical_scale`` contains None for some axis is skipped in the
-        physical direction, because there is no complete scale to apply. The message
-        names the missing axes: a button press with no visible effect and no
-        explanation is its own defect.
-
-        Args:
-            physical: ``True`` to apply the physical micron scale, ``False`` to reset
-                to pixel coordinates.
-        """
-        group = self._resolve_load_group()
-        if group.status == "empty":
-            self._notify("No layers loaded by this plugin are in the viewer.")
-            return
-        if group.status == "foreign":
-            self._notify("The selected layers were not loaded by this plugin, so nothing was changed.")
-            return
-
-        # Annotations do not block this, in either direction. An annotation drawn while
-        # the image was already in microns is stored in its own data space at scale 1,
-        # which is a micron position, so returning the image to pixels moves it out
-        # from under the annotation exactly as the other direction does. Neither
-        # direction is the repair, so the panel warns about both and refuses neither.
-
-        # BOTH DIRECTIONS, and before anything moves. A layer whose array no longer has
-        # the layer's own number of dimensions raises out of napari's slicer on ANY
-        # scale assignment, the pixel one included, and a layer whose stored scale is
-        # not the layer's own length has nothing to apply in either direction. Asked
-        # here rather than inside the loop, because a loop that finds out on its fourth
-        # layer has already moved three, which is the mixed geometry this whole area
-        # exists to prevent.
-        blocked = self._untransformable_in_group(group.layers)
-        if blocked:
-            self._notify(f"{self._untransformable_refusal(group.name, physical, blocked)} Nothing was changed.")
-            self._update_layer_state_label()
-            return
-
-        if physical:
-            uncalibrated = self._uncalibrated_in_group(group.layers)
-            if uncalibrated:
-                # All of the group or none of it: flipping the calibrated layers and
-                # leaving the rest at scale 1 is the mixed geometry this exists to
-                # prevent. The refusal names what is missing, because a button press
-                # with no visible effect and no explanation is its own defect.
-                self._notify(f"{self._uncalibrated_refusal(group.name, uncalibrated)} Nothing was changed.")
-                self._update_layer_state_label()
-                return
-
-        try:
-            changed, rescaled = self._apply_coordinate_mode(group.layers, physical=physical, recipes=False)
-        except _CoordinateChangeFailed as failure:
-            # The preflight said every layer of this group could take the change and one
-            # of them then could not. Nothing is left half done, so the sentence says so.
-            self._notify(f"{failure.sentence(group.name)} Nothing was changed.")
-            _suppressed(f"set '{group.name}' to {failure.mode_name}", failure.cause)
-            self._update_layer_state_label()
-            return
-
-        # Named for what it is. "target" reads like a path, and a scan for paths leaking
-        # into user-facing strings has to be able to tell them apart.
-        mode_name = "physical µm" if physical else "pixel (1, 1, 1)"
-        self._notify(f"Set {changed} layer(s) from {group.name} to {mode_name} scale.")
-        if rescaled:
-            self._refit_view_keeping_angles()
-        # The state line above these buttons describes the group, and nothing here
-        # changed the selection -- only the scales in it. Refreshed explicitly, or it
-        # keeps reporting what the layers were before the click.
-        self._update_layer_state_label()
-
-    def _apply_coordinate_mode(self, layers: list, *, physical: bool, recipes: bool) -> tuple[int, int]:
+    def _apply_coordinate_mode(self, layers: list, *, physical: bool, recipes: bool = True) -> tuple[int, int]:
         """Put a whole group into one coordinate mode, or leave it exactly as it was.
 
         THE PREFLIGHT IS NOT ENOUGH. `_untransformable_in_group` refuses a group it can
@@ -2266,8 +2613,15 @@ class ND2ReaderWidget(QWidget):
         if dims is None or step is None:
             return
         with contextlib.suppress(Exception):
-            if len(step) == int(dims.ndim) and tuple(int(value) for value in dims.current_step) != step:
-                dims.current_step = step
+            if len(step) != int(dims.ndim):
+                return
+            nsteps = getattr(dims, "nsteps", None)
+            if nsteps is not None and len(nsteps) == len(step):
+                target = tuple(min(max(0, int(v)), max(0, int(n) - 1)) for v, n in zip(step, nsteps, strict=True))
+            else:
+                target = tuple(int(v) for v in step)
+            if tuple(int(value) for value in dims.current_step) != target:
+                dims.current_step = target
 
     @staticmethod
     def _untransformable_in_group(layers: list) -> list[tuple[str, str]]:
@@ -2308,54 +2662,49 @@ class ND2ReaderWidget(QWidget):
             ndim = int(getattr(layer, "ndim", 0))
             stored = tuple((getattr(layer, "metadata", {}) or {}).get("physical_scale") or ())
             if not stored or len(stored) != ndim:
-                blocked.append(
-                    (name, f"its stored voxel size has {len(stored)} value(s) for a {ndim}-dimensional layer")
+                logger.debug(
+                    "napari-nd2-loader: '%s' stored physical_scale has %d value(s) for a %dD layer",
+                    name,
+                    len(stored),
+                    ndim,
                 )
+                blocked.append((name, "was changed outside this plugin and can no longer be rescaled"))
                 continue
             expected = ndim + 1 if getattr(layer, "rgb", False) else ndim
             data_ndim = getattr(getattr(layer, "data", None), "ndim", None)
             if isinstance(data_ndim, int) and data_ndim != expected:
-                blocked.append(
-                    (name, f"its array is {data_ndim}-dimensional where a {ndim}-dimensional layer needs {expected}")
+                logger.debug(
+                    "napari-nd2-loader: '%s' data is %dD where a %dD layer needs %dD",
+                    name,
+                    data_ndim,
+                    ndim,
+                    expected,
                 )
+                blocked.append((name, "was changed outside this plugin and can no longer be rescaled"))
         return blocked
 
     @staticmethod
     def _untransformable_refusal(group_name: str, physical: bool, blocked: list[tuple[str, str]]) -> str:
-        """Why a group cannot change coordinate mode, in the wording both routes use.
-
-        Beside :meth:`_uncalibrated_refusal` and for the same reason: two controls flip
-        a group's coordinate mode, and one sentence is what stops them drifting into
-        two answers to one question.
-        """
+        """Why a file's layers cannot switch units, in plain language."""
         detail = ", ".join(f"{name} ({reason})" for name, reason in blocked[:4])
         more = f" and {len(blocked) - 4} more" if len(blocked) > 4 else ""
-        where = "µm" if physical else "pixel coordinates"
+        where = "micrometres" if physical else "pixels"
         return (
             f"Not switching {group_name} to {where}: {detail}{more}. "
-            "The coordinate mode is applied to the whole file at once, so moving the rest would leave "
-            "the group with some layers in µm and others in pixels, which is a wrong geometry rather "
-            "than a partial one."
+            "Units apply to all layers of this file at once, so moving the rest would leave "
+            "some layers in micrometres and others in pixels, which is wrong geometry."
         )
 
     @staticmethod
     def _uncalibrated_refusal(group_name: str, uncalibrated: list[tuple[str, list[str]]]) -> str:
-        """Why a group cannot go to microns, in the one wording both routes use.
-
-        Two controls flip a group's coordinate mode, the µm button and the units radio
-        through Update. One sentence, so the two cannot drift into disagreement.
-
-        THE REASON ONLY, AND NOT WHAT THE PRESS DID. "Nothing was changed" is true of a
-        button that does one thing and false of a commit that has already added,
-        swapped and removed, so each caller adds its own last clause.
-        """
+        """Why a file's layers cannot switch to micrometres."""
         detail = ", ".join(f"{name} ({'/'.join(axes)})" for name, axes in uncalibrated[:4])
         more = f" and {len(uncalibrated) - 4} more" if len(uncalibrated) > 4 else ""
         return (
-            f"Not switching {group_name} to µm: {detail}{more} "
+            f"Not switching {group_name} to micrometres: {detail}{more} "
             f"{'has' if len(uncalibrated) == 1 else 'have'} no calibration on every spatial axis. "
-            "Applying microns to the rest would leave the group with one axis in pixels and the "
-            "others in microns, which is a wrong geometry rather than a partial one."
+            "Applying micrometres to the rest would leave this file's layers with one axis in pixels "
+            "and the others in micrometres, which is wrong geometry."
         )
 
     @staticmethod
@@ -2441,11 +2790,11 @@ class ND2ReaderWidget(QWidget):
             self._annotation_warning.show_message("")
             return
         count = len(drawn)
-        kinds = sorted({_layer_kind(layer) for layer in drawn})
+        kinds = sorted({_friendly_layer_kind(_layer_kind(layer)) for layer in drawn})
         self._annotation_warning.show_message(
-            f"{count} annotation layer{'s' if count != 1 else ''} ({', '.join(kinds)}) "
-            f"{'are' if count != 1 else 'is'} not transformed with ND2 images. Changing the "
-            "coordinate mode may misalign annotations that belong to one."
+            f"{count} drawn layer{'s' if count != 1 else ''} ({', '.join(kinds)}) "
+            f"{'do' if count != 1 else 'does'} not follow the ND2 images when their units change. "
+            "Switching pixels / µm can move an image out from under what was drawn on it."
         )
 
     def _all_layers(self) -> list:
@@ -2469,7 +2818,10 @@ class ND2ReaderWidget(QWidget):
         Skipped when nothing changed, so the direction that is already applied does not
         move the view. Nothing here touches the selection.
         """
-        camera = getattr(self.viewer, "camera", None)
+        scene = getattr(self.viewer, "scene", None)
+        camera = getattr(scene, "camera", None) if scene is not None else None
+        if camera is None:
+            camera = getattr(self.viewer, "camera", None)
         reset = getattr(self.viewer, "reset_view", None)
         if camera is None or not callable(reset):
             return
@@ -2487,7 +2839,7 @@ class ND2ReaderWidget(QWidget):
 
         A message that cannot be shown is still not worth failing a load over.
         """
-        logger.info("napari-nd2: %s", message)
+        logger.info("napari-nd2-loader: %s", message)
         with contextlib.suppress(Exception):
             show_info(message)
 
@@ -2526,7 +2878,7 @@ class ND2ReaderWidget(QWidget):
         p_count = self._position_count()
         for i in range(p_count):
             label = self._position_names[i] if i < len(self._position_names) else f"pos{i}"
-            cb = QCheckBox(label)
+            cb = _ElidingCheckBox(label)
             # Only the first position when there is a choice. Loading all of them stacks
             # every position on the same spot, which is a pile rather than a picture;
             # All is one click away.
@@ -2726,8 +3078,9 @@ class ND2ReaderWidget(QWidget):
             return ""
         one = len(refused) == 1
         return (
-            f"{'/'.join(refused)} {'is' if one else 'are'} left unresampled: an axis of one sample has "
-            "no extent, so no voxel size describes the result. The other axes are resampled as asked."
+            f"{'/'.join(refused)} {'has' if one else 'have'} only one slice, so "
+            f"{'it is' if one else 'they are'} left as {'it is' if one else 'they are'}. "
+            "The other axes are resized as asked."
         )
 
     def _requested_zoom(self, axes: list[str], shape: tuple[int, ...]) -> list[float]:
@@ -2737,7 +3090,7 @@ class ND2ReaderWidget(QWidget):
         return self._isotropic_zoom(axes, tuple(shape), refuse=False)
 
     def _isotropic_skip_reason(self, axes: list[str]) -> str:
-        """Why isotropic resampling will not run, or ``""`` if it will."""
+        """Why isotropic resizing will not run, or ``""`` if it will."""
         if not self._resample_iso_radio.isChecked():
             return ""
         spatial_axes = [ax for ax in ["Z", "Y", "X"] if ax in axes]
@@ -2745,8 +3098,8 @@ class ND2ReaderWidget(QWidget):
         if not unknown:
             return ""
         return (
-            f"Isotropic resampling skipped: the file has no {'/'.join(unknown)} "
-            "calibration, and a resize factor cannot be derived without it."
+            f"Isotropic resizing skipped: the file has no {'/'.join(unknown)} "
+            "calibration, so a resize factor cannot be computed."
         )
 
     def _zoom_with_ram_guard(
@@ -2790,8 +3143,8 @@ class ND2ReaderWidget(QWidget):
             message = (
                 f"{stage} skipped: it would need "
                 f"{self._format_bytes(estimated_bytes)}, more than the "
-                f"{self._format_bytes(free)} available. "
-                "The data was loaded unresampled."
+                f"{self._format_bytes(free)} free. "
+                "The image was loaded unresized."
             )
             self._resample_warning_label.setText(message)
             # Skipping quietly would leave the user believing the array is
@@ -2835,18 +3188,17 @@ class ND2ReaderWidget(QWidget):
         }
         for axis in ["Z", "Y", "X"]:
             spin = axis_to_spin[axis]
-            if axis in axes_wo_pc:
-                spin.setEnabled(True)
-                spin.blockSignals(True)
-                spin.setValue(int(base[axes_wo_pc.index(axis)]))
-                spin.blockSignals(False)
-            else:
-                spin.setEnabled(False)
-                spin.blockSignals(True)
-                spin.setValue(1)
-                spin.blockSignals(False)
+            with QSignalBlocker(spin):
+                if axis in axes_wo_pc:
+                    spin.setEnabled(True)
+                    spin.setValue(int(base[axes_wo_pc.index(axis)]))
+                else:
+                    spin.setEnabled(False)
+                    spin.setValue(1)
 
     def _on_manual_target_changed(self) -> None:
+        if self._hydrating:
+            return
         sender = self.sender()
         if not isinstance(sender, QSpinBox):
             self._update_result_shape_labels()
@@ -2881,9 +3233,8 @@ class ND2ReaderWidget(QWidget):
             base_size = max(1, base[axes_wo_pc.index(axis)])
             target = max(1, round(base_size * ratio))
             spin = spin_for_axis[axis]
-            spin.blockSignals(True)
-            spin.setValue(target)
-            spin.blockSignals(False)
+            with QSignalBlocker(spin):
+                spin.setValue(target)
 
     def _preview_output_shape(self) -> tuple[int, ...]:
         """Shape after isotropic resampling, before manual reshape. ``()`` if unknown."""
@@ -2913,6 +3264,7 @@ class ND2ReaderWidget(QWidget):
 
         axes_wo_pc = self._array_axes()
         base_shape = tuple(int(self._sizes[ax]) for ax in axes_wo_pc)
+        dims_text = _format_layer_dims(axes_wo_pc, tuple(iso_shape), base_shape)
         if base_shape == tuple(iso_shape):
             reason = " ".join(
                 note
@@ -2922,20 +3274,14 @@ class ND2ReaderWidget(QWidget):
                 )
                 if note
             )
-            return f"{iso_shape}  ({reason})" if reason else str(iso_shape)
+            return f"{dims_text} ({reason})" if reason else f"{dims_text} (unchanged)"
 
-        grew = [
-            f"{ax} {before} -> {after}"
-            for ax, before, after in zip(axes_wo_pc, base_shape, iso_shape, strict=True)
-            if before != after
-        ]
         before_bytes = estimate_nbytes(base_shape, self._dtype)
         after_bytes = estimate_nbytes(tuple(iso_shape), self._dtype)
         achieved = self._achieved_spacing_text(axes_wo_pc, base_shape, tuple(iso_shape))
         return (
-            f"{iso_shape}  ({', '.join(grew)};  "
-            f"{before_bytes / 1024**3:.2f} GB -> {after_bytes / 1024**3:.2f} GB per layer)"
-            f"{achieved}"
+            f"{dims_text}; {self._format_bytes(before_bytes)} -> {self._format_bytes(after_bytes)} "
+            f"per channel{achieved}"
         )
 
     def _achieved_spacing_text(
@@ -2944,33 +3290,17 @@ class ND2ReaderWidget(QWidget):
         base_shape: tuple[int, ...],
         output_shape: tuple[int, ...],
     ) -> str:
-        """Say the voxel spacing the resample lands on, per spatial axis.
-
-        Output shapes are integers, so an isotropic resample reaches cubic voxels
-        only when the ratios happen to divide. Quoting the spacing it did reach
-        is the difference between "approximately isotropic" as a hedge and as a
-        statement anyone can check.
-        """
+        """Say the voxel spacing the resize lands on, per spatial axis."""
         factors = centre_to_centre_factors(base_shape, output_shape)
         parts = [
-            f"{ax} {_format_voxel(_scaled_voxel(self._voxel_um[ax], factors[axes.index(ax)]))}"
+            f"{ax} {_format_voxel(_scaled_voxel(self._voxel_um[ax], factors[axes.index(ax)]))} µm"
             for ax in ("Z", "Y", "X")
             if ax in axes and self._voxel_um.get(ax) is not None
         ]
-        return f";  approximately isotropic at {', '.join(parts)}" if parts else ""
+        return f"; spacing {', '.join(parts)}" if parts else ""
 
     def _update_result_shape_labels(self) -> None:
-        """Rewrite everything derived from the resolved strategy, in one place.
-
-        Silent while the panel is being hydrated from an entry. Switching files
-        shows a different file and does nothing else, and this is the funnel
-        every control change reaches, so this is where "does nothing else" is
-        enforced rather than in each caller.
-
-        The enabled state of the resampling group, the result shape, the strategy
-        sentence and the summary all come from the same ``resolve_strategy``
-        call, so they cannot disagree with each other on screen.
-        """
+        """Rewrite everything derived from the resolved strategy, in one place."""
         if self._hydrating:
             return
         strategy = self.resolve_strategy()
@@ -2984,9 +3314,10 @@ class ND2ReaderWidget(QWidget):
         raw = tuple(int(self._sizes[ax]) for ax in axes_wo_pc) if axes_wo_pc and self._sizes else ()
 
         if mode == "lazy":
-            # Lazy loads hand the raw per-channel array to napari and skip
-            # resampling, so the result is the file's own shape.
-            self._result_shape_label.setText(f"{raw}  (lazy loads are not resampled)" if raw else "-")
+            # Virtual stacks hand the raw per-channel array to napari and skip resizing.
+            self._result_shape_label.setText(
+                f"{_format_layer_dims(axes_wo_pc, raw)} (a virtual stack is not resized)" if raw else "-"
+            )
         else:
             iso_shape = self._preview_output_shape()
             if not iso_shape:
@@ -2995,9 +3326,18 @@ class ND2ReaderWidget(QWidget):
                 self._result_shape_label.setText(self._isotropic_preview_text(iso_shape))
             elif self._resample_custom_radio.isChecked():
                 manual_zoom = self._manual_zoom(iso_shape, axes_wo_pc)
-                self._result_shape_label.setText(str(shape_after_zoom(iso_shape, manual_zoom)))
+                out_shape = shape_after_zoom(iso_shape, manual_zoom)
+                dims_text = _format_layer_dims(axes_wo_pc, out_shape, raw)
+                if out_shape == raw:
+                    self._result_shape_label.setText(f"{dims_text} (unchanged)")
+                else:
+                    before_b = estimate_nbytes(raw, self._dtype)
+                    after_b = estimate_nbytes(out_shape, self._dtype)
+                    self._result_shape_label.setText(
+                        f"{dims_text}; {self._format_bytes(before_b)} -> {self._format_bytes(after_b)} per channel"
+                    )
             else:
-                self._result_shape_label.setText(f"{iso_shape}  unchanged")
+                self._result_shape_label.setText(f"{_format_layer_dims(axes_wo_pc, iso_shape)} (unchanged)")
 
         self._summary_label.setText(self._summary_text(strategy))
         self._update_volume_warning(strategy)
@@ -3066,56 +3406,63 @@ class ND2ReaderWidget(QWidget):
         parts = [f"{channels} channel{'s' if channels != 1 else ''}"]
         if positions > 1 or "P" in self._sizes:
             parts.append(f"{positions} position{'s' if positions != 1 else ''}")
-        for axis in ("Z", "T"):
-            if axis in self._sizes and int(self._sizes[axis]) > 1:
-                parts.append(f"{self._sizes[axis]} {axis}")
+        if "Z" in self._sizes and int(self._sizes["Z"]) > 1:
+            z = int(self._sizes["Z"])
+            parts.append(f"{z} slices")
+        if "T" in self._sizes and int(self._sizes["T"]) > 1:
+            t = int(self._sizes["T"])
+            parts.append(f"{t} frames")
 
-        units = "physical µm" if self._units_physical_radio.isChecked() else "pixel units"
+        units = "µm" if self._units_physical_radio.isChecked() else "pixels"
         if strategy.mode == "lazy":
-            resample = "no resampling"
+            resample = ""
         elif self._resample_iso_radio.isChecked():
-            resample = "isotropic voxels"
+            resample = "; isotropic"
         elif self._resample_custom_radio.isChecked():
-            resample = "custom shape"
+            resample = "; custom size"
         else:
-            resample = "no resampling"
+            resample = ""
 
         if strategy.mode == "lazy":
             if not strategy.stack_bytes:
                 in_3d = ""
             elif self._stacks_are_one_volume():
-                in_3d = f", {self._format_bytes(strategy.stack_bytes * strategy.layers)} in 3D"
+                in_3d = f"; in the 3D view, {self._format_bytes(strategy.stack_bytes * strategy.layers)}"
             else:
-                in_3d = f", {self._format_bytes(strategy.stack_bytes)} per stack in 3D"
+                in_3d = f"; in the 3D view, {self._format_bytes(strategy.stack_bytes)} per stack"
             cost = (
-                f"{self._format_bytes(strategy.insert_bytes)} to load, "
+                f"{self._format_bytes(strategy.insert_bytes)} to open, "
                 f"{self._format_bytes(strategy.plane_bytes)} per plane{in_3d}"
             )
+            mode_text = "virtual stack"
         else:
-            cost = f"{self._format_bytes(strategy.eager_bytes)} into RAM"
-        held = "Dask" if strategy.mode == "lazy" else "in RAM"
-        return f"{' × '.join(parts)}; {strategy.mode} ({held}); {units}; {resample}; {cost}."
+            cost = self._format_bytes(strategy.eager_bytes)
+            mode_text = "into memory"
+        return f"{' × '.join(parts)}; {mode_text}; {units}{resample}; {cost}."
 
     def _update_units_label(self) -> None:
-        """Say what the units choice will actually produce for this file."""
+        """Say what the per-file units choice produces on Load or Update."""
         if not self._sizes:
             self._units_label.setText("-")
             return
         if not self._units_physical_radio.isChecked():
-            self._units_label.setText("Layers load at scale 1. Labels drawn at scale 1 overlay them exactly.")
+            self._units_label.setText(
+                "Applies to this file on Load or Update. Images load in pixels, with no calibration; "
+                "masks and ROIs drawn on them line up pixel for pixel."
+            )
             return
         missing = _uncalibrated_axes(self._voxel_um, self._layer_axes())
         if missing:
-            # What the load will actually do. Promising microns on the calibrated axes
-            # only would describe the mixed geometry the load refuses and snaps back
-            # from, which is a load that never happens.
             one = len(missing) == 1
             self._units_label.setText(
                 f"{', '.join(missing)} {'is' if one else 'are'} uncalibrated in this file, so it loads in "
-                "pixels: micrometres on some axes only would be wrong geometry in 3D."
+                "pixels: micrometres on some axes only would give wrong geometry in 3D."
             )
         else:
-            self._units_label.setText("Layers load in µm, so rulers and measurements are correct.")
+            self._units_label.setText(
+                "Applies to this file on Load or Update. Images use this file's voxel size in "
+                "micrometres (no reload needed to switch), so rulers and measurements are right."
+            )
 
     def _update_layer_state_label(self, event=None) -> None:  # noqa: ARG002 - signal signature
         if self._batching:
@@ -3123,21 +3470,27 @@ class ND2ReaderWidget(QWidget):
         self._update_layer_state_label_now()
 
     def _update_layer_state_label_now(self) -> None:
-        """Light the segment the resolved group is in, and say what that group is.
-
-        Exactly one segment when the group agrees. Neither when it is mixed, which is
-        the state an exclusive button group cannot express and the reason this one is
-        not exclusive. A group is loaded in one state, so mixed here means someone
-        changed a single layer's scale by hand.
-        """
+        """Describe the resolved group, display rules, and viewer-wide unit agreement."""
         group = self._resolve_load_group()
+        agreed_unit, mixed_sentence = self._viewer_unit_agreement()
         if group.status == "empty":
-            self._layer_state_label.setText("No ND2 layers loaded.")
-            self._set_unit_segments(None)
+            self._set_state_label_text("No ND2 layers loaded.")
             return
         if group.status == "foreign":
-            self._layer_state_label.setText("The selected layers were not loaded by this plugin.")
-            self._set_unit_segments(None)
+            # The gallery and mixed-unit sentences belong to the viewer, not to the
+            # selection, and the moment a foreign layer is added it is the selected
+            # one: this is when the reason the gallery went off has to be readable.
+            sentences = ["The selected layers were not loaded by this plugin."]
+            for extra in (
+                mixed_sentence,
+                display.base_sentence(self.viewer),
+                display.gallery_sentence(self.viewer),
+                display.slider_sentence(self.viewer),
+            ):
+                if extra:
+                    sentences.append(extra)
+            self._set_state_label_text(" ".join(sentences))
+            self._sync_scale_bar_unit(agreed_unit)
             return
 
         physical, pixels = self._group_unit_counts(group.layers)
@@ -3154,15 +3507,95 @@ class ND2ReaderWidget(QWidget):
         if edited:
             detail += f", {edited} changed by hand"
         name = self._elide_middle(group.name, max(120, self.PANEL_MIN_WIDTH - 130))
-        self._layer_state_label.setText(f"{name}: {total} layer{'s' if total != 1 else ''}, {detail}.")
+        pos_clause = self._loaded_positions_clause(group.layers)
+        if pos_clause:
+            sentences = [f"{name}: {total} layer{'s' if total != 1 else ''}, {detail} ({pos_clause})."]
+        else:
+            sentences = [f"{name}: {total} layer{'s' if total != 1 else ''}, {detail}."]
+        if mixed_sentence:
+            sentences.append(mixed_sentence)
+        sentences.extend(self._display_sentences(group.layers))
+        self._set_state_label_text(" ".join(sentences))
 
         settled = None
         if physical and not pixels:
             settled = True
         elif pixels and not physical:
             settled = False
-        self._set_unit_segments(settled)
         self._sync_layer_units(group.layers, settled)
+
+    def _loaded_positions_clause(self, layers: list) -> str:
+        """Format loaded position names for the state line when the file named any position."""
+        if not layers:
+            return ""
+        load_id = registry.load_id_of(self.viewer, layers[0])
+        snapshot = registry.snapshot_of(self.viewer, load_id) if load_id else {}
+        snap_names = list(snapshot.get("position_names") or [])
+        by_index: dict[int, str] = {}
+        for layer in layers:
+            record = (getattr(layer, "metadata", {}) or {}).get(METADATA_KEY)
+            if not isinstance(record, dict):
+                continue
+            try:
+                pos_idx = int(record["position_index"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            raw = str(record.get("position_name") or "").strip()
+            if not raw and 0 <= pos_idx < len(snap_names):
+                raw = raw_position_name(pos_idx, snap_names[pos_idx])
+            if pos_idx not in by_index or (raw and not by_index[pos_idx]):
+                by_index[pos_idx] = raw
+        if not any(by_index.values()):
+            return ""
+        labels = [format_position_label(idx, raw) for idx, raw in sorted(by_index.items())]
+        if len(labels) <= 3:
+            return ", ".join(labels)
+        return ", ".join(labels[:3]) + f" and {len(labels) - 3} more"
+
+    def _display_sentences(self, layers: list) -> list[str]:
+        """How this group is shown, in words: channels off their natural hue, and the gallery.
+
+        Names each channel not shown in its natural hue once, from the file's
+        recorded wavelengths, so a biologist who sees Cy5 in cyan is told why, and
+        says whether the positions are tiles, and why not when the plugin turned its
+        gallery off. Both read from the viewer's state, never from the layers' current
+        colours, which the user is free to change.
+        """
+        sentences: list[str] = []
+        try:
+            load_id = registry.load_id_of(self.viewer, layers[0]) if layers else None
+            snapshot = registry.snapshot_of(self.viewer, load_id) if load_id else {}
+            names = list(snapshot.get("channel_names") or [])
+            if names:
+                notes = colour_notes(names, snapshot.get("channel_emission_nm"), snapshot.get("channel_colors"))
+                # Not for a channel the user has since recoloured: the sentence
+                # is about the colour this plugin chose, and that one is gone.
+                labels = channel_labels(names)
+                recoloured = set()
+                for layer in layers:
+                    record = (getattr(layer, "metadata", {}) or {}).get(METADATA_KEY) or {}
+                    given = record.get("colormap")
+                    current = getattr(getattr(layer, "colormap", None), "name", getattr(layer, "colormap", None))
+                    index = record.get("channel_index")
+                    if given and current is not None and str(current) != str(given) and isinstance(index, int):
+                        recoloured.add(index)
+                notes = [
+                    note
+                    for note in notes
+                    if not any(note.startswith(labels[index] + " ") for index in recoloured if 0 <= index < len(labels))
+                ]
+                if notes:
+                    sentences.append("; ".join(notes) + ".")
+            for extra in (
+                display.base_sentence(self.viewer),
+                display.gallery_sentence(self.viewer),
+                display.slider_sentence(self.viewer),
+            ):
+                if extra:
+                    sentences.append(extra)
+        except Exception as exc:
+            _suppressed("describe how this group is shown", exc)
+        return sentences
 
     @staticmethod
     def _recorded_mode(layer) -> str | None:
@@ -3224,12 +3657,87 @@ class ND2ReaderWidget(QWidget):
         """How many of these layers hold a scale nobody asked this panel for."""
         return sum(1 for layer in layers if cls._disagrees_with_record(layer))
 
-    def _set_unit_segments(self, physical: bool | None) -> None:
-        """Light one segment, or neither when the selection does not agree."""
-        for button, lit in ((self._unit_um_button, physical is True), (self._unit_px_button, physical is False)):
-            was = button.blockSignals(True)
-            button.setChecked(lit)
-            button.blockSignals(was)
+    @classmethod
+    def _layer_axis_units(cls, layer) -> tuple[tuple[str, str], ...] | None:
+        """Per-axis ``(axis_name, unit)`` for a plugin-owned layer, or None if unknown."""
+        mode = cls._recorded_mode(layer)
+        if mode is None:
+            return None
+        ndim = int(getattr(layer, "ndim", 0))
+        if ndim <= 0:
+            return None
+        axes = tuple(str(ax) for ax in (getattr(layer, "axis_labels", None) or ()))
+        if len(axes) != ndim:
+            axes = tuple(f"axis {i}" for i in range(ndim))
+        if mode == "pixel":
+            return tuple((ax, "pixel") for ax in axes)
+        stored = tuple((getattr(layer, "metadata", {}) or {}).get("physical_scale") or ())
+        if len(stored) == ndim:
+            return tuple(
+                (ax, "um" if ax in _SPATIAL_AXES and size is not None else "pixel")
+                for ax, size in zip(axes, stored, strict=True)
+            )
+        return tuple((ax, "um" if ax in _SPATIAL_AXES else "pixel") for ax in axes)
+
+    def _viewer_unit_agreement(self) -> tuple[str | None, str]:
+        """Viewer-wide unit agreement across every plugin-owned layer.
+
+        Returns ``(scale_bar_unit, mixed_sentence)``. On napari 0.7 the scale bar
+        unit is set ONLY when every plugin layer agrees, matching napari 0.8+.
+        Also catches napari's right-aligned axis mismatch when a ``(T, Y, X)``
+        time series sits beside a ``(Z, Y, X)`` stack in µm.
+        """
+        ours = self._plugin_layers()
+        if not ours:
+            return None, ""
+        modes: set[str] = set()
+        hand_edited = False
+        axis_maps: list[tuple[tuple[str, str], ...]] = []
+        for layer in ours:
+            if self._disagrees_with_record(layer):
+                hand_edited = True
+            mode = self._recorded_mode(layer)
+            if mode is not None:
+                modes.add(mode)
+            per_axis = self._layer_axis_units(layer)
+            if per_axis is not None:
+                axis_maps.append(per_axis)
+
+        if "physical" in modes and "pixel" in modes:
+            return (
+                None,
+                "Mixed units in the viewer: some ND2 layers are in µm and others are in pixels, "
+                "so napari cannot show one scale-bar unit for all of them.",
+            )
+
+        if modes == {"physical"} and len(axis_maps) > 1:
+            max_ndim = max(len(m) for m in axis_maps)
+            for offset in range(1, max_ndim + 1):
+                units_here = {m[-offset][1] for m in axis_maps if len(m) >= offset}
+                if len(units_here) > 1:
+                    names_here = {m[-offset][0] for m in axis_maps if len(m) >= offset}
+                    if {"T", "Z"}.issubset(names_here):
+                        return (
+                            None,
+                            "Mixed units in the viewer: a time axis (T) and a Z axis share the same slider "
+                            "position in different units, so napari cannot use µm across all layers.",
+                        )
+                    return (
+                        None,
+                        "Mixed units in the viewer: open files put different units on the same axis "
+                        "position, so napari cannot use µm across all layers.",
+                    )
+
+        if hand_edited or len(modes) != 1:
+            return None, ""
+        only = next(iter(modes))
+        return ("um" if only == "physical" else "pixel"), ""
+
+    def _sync_scale_bar_unit(self, unit: str | None) -> None:
+        """On napari 0.7 only, set ``viewer.scale_bar.unit`` from viewer-wide agreement."""
+        if not _scale_bar_reads_layer_units():
+            with contextlib.suppress(Exception):
+                self.viewer.scale_bar.unit = unit
 
     def _sync_layer_units(self, layers: list, physical: bool | None) -> None:
         """Tell napari what a load group's layers are measured in.
@@ -3242,52 +3750,48 @@ class ND2ReaderWidget(QWidget):
         and ignores layer units, so on 0.7 the bar stays unlabelled while the layers
         say microns. Setting it there is gated on the version rather than tried and
         caught, because on 0.8.0 the same attribute is deprecated: touching it raises a
-        DeprecationWarning and changes nothing.
-
-        Left alone when the group is mixed: there is no single right answer then, and a
-        scale bar reading µm over pixel-scaled layers is the other half of the problem.
+        DeprecationWarning and changes nothing. On 0.7 the scale bar unit is set ONLY
+        when every plugin layer in the viewer agrees, otherwise ``None``.
         """
-        if physical is None:
-            return
-        unit = "um" if physical else "pixel"
-        relabelled: list = []
-        for layer in layers:
-            # A layer this plugin did not load is not ours to relabel.
-            if not (getattr(layer, "metadata", {}) or {}).get("physical_scale"):
-                continue
-            # Nor is one whose scale someone has since changed by hand. The mode on the
-            # record says what was applied, and that layer is no longer in it, so there
-            # is no unit this can state without inventing one.
-            if self._disagrees_with_record(layer):
-                continue
-            ndim = int(layer.ndim)
-            axes = tuple(getattr(layer, "axis_labels", None) or ())
-            stored = tuple((getattr(layer, "metadata", {}) or {}).get("physical_scale") or ())
-            if len(axes) == ndim and len(stored) == ndim:
-                # Follow what was recorded, not what the axis is called. Microns belong
-                # to axes that have a size in microns: a time axis has none, and
-                # neither does a spatial axis the file never calibrated. Keying on the
-                # name alone tells napari a Z sitting at scale 1.0 is measured in
-                # micrometres.
-                units = tuple(
-                    unit if ax in _SPATIAL_AXES and size is not None else "pixel"
-                    for ax, size in zip(axes, stored, strict=True)
-                )
-            elif len(axes) == ndim:
-                units = tuple(unit if ax in _SPATIAL_AXES else "pixel" for ax in axes)
-            else:
-                units = tuple([unit] * ndim)
-            with contextlib.suppress(Exception):
-                # A test double may have no units at all before this writes them.
-                before = tuple(str(value) for value in (getattr(layer, "units", None) or ()))
-                layer.units = units
-                if tuple(str(value) for value in (getattr(layer, "units", None) or ())) != before:
-                    relabelled.append(layer)
-        self._reslice_with_current_units(relabelled)
+        if physical is not None:
+            unit = "um" if physical else "pixel"
+            relabelled: list = []
+            for layer in layers:
+                # A layer this plugin did not load is not ours to relabel.
+                if not (getattr(layer, "metadata", {}) or {}).get("physical_scale"):
+                    continue
+                # Nor is one whose scale someone has since changed by hand. The mode on the
+                # record says what was applied, and that layer is no longer in it, so there
+                # is no unit this can state without inventing one.
+                if self._disagrees_with_record(layer):
+                    continue
+                ndim = int(layer.ndim)
+                axes = tuple(getattr(layer, "axis_labels", None) or ())
+                stored = tuple((getattr(layer, "metadata", {}) or {}).get("physical_scale") or ())
+                if len(axes) == ndim and len(stored) == ndim:
+                    # Follow what was recorded, not what the axis is called. Microns belong
+                    # to axes that have a size in microns: a time axis has none, and
+                    # neither does a spatial axis the file never calibrated. Keying on the
+                    # name alone tells napari a Z sitting at scale 1.0 is measured in
+                    # micrometres.
+                    units = tuple(
+                        unit if ax in _SPATIAL_AXES and size is not None else "pixel"
+                        for ax, size in zip(axes, stored, strict=True)
+                    )
+                elif len(axes) == ndim:
+                    units = tuple(unit if ax in _SPATIAL_AXES else "pixel" for ax in axes)
+                else:
+                    units = tuple([unit] * ndim)
+                with contextlib.suppress(Exception):
+                    # A test double may have no units at all before this writes them.
+                    before = tuple(str(value) for value in (getattr(layer, "units", None) or ()))
+                    layer.units = units
+                    if tuple(str(value) for value in (getattr(layer, "units", None) or ())) != before:
+                        relabelled.append(layer)
+            self._reslice_with_current_units(relabelled)
 
-        if not _scale_bar_reads_layer_units():
-            with contextlib.suppress(Exception):
-                self.viewer.scale_bar.unit = unit
+        agreed_unit, _ = self._viewer_unit_agreement()
+        self._sync_scale_bar_unit(agreed_unit)
 
     def _reslice_with_current_units(self, layers: list) -> None:
         """Make napari slice these layers again under the units they now carry.
@@ -3341,46 +3845,42 @@ class ND2ReaderWidget(QWidget):
         """
         return QApplication.instance() is None or not self.isVisible()
 
-    def _confirm_eager_over_budget(self) -> bool:
-        """Ask before an eager load the machine cannot hold.
+    def _ask_warning(self, title: str, text: str, *, accept_label: str = "Load anyway") -> bool:
+        """Show a confirmation warning defaulting to Cancel.
 
-        Reached when the RESOLVED mode is eager and the estimate does not fit in
-        free memory, which is what ``_forced_eager_over_budget`` decides. An
-        explicit Eager is the ordinary route, and Auto reaches it by asking for a
-        resample, which only an eager read performs. Plain Auto cannot, because
-        its own rule refuses eager above half of free memory, and neither can a
-        remembered Auto answer, which is held inside that same band. An unknown
-        free-memory figure raises no dialog here, because there is no threshold
-        to be over, and Auto answers lazy for that case anyway.
-
-        Modal and blocking on purpose, unlike the 2D/3D warning, which is a line
-        of text and not a dialog at all: there is nothing to do while this answer
-        is pending, and the alternative is starting a load that ends in the OOM
-        killer. `_update_volume_warning` says why the 3D switch cannot be asked
-        about.
+        Routes through ``QMessageBox.warning`` whenever a test has monkeypatched it,
+        and presents ``accept_label`` / ``Cancel`` (default Cancel) for real users.
         """
+        if QMessageBox.warning is not _REAL_QMESSAGEBOX_WARNING:
+            answer = QMessageBox.warning(
+                self,
+                title,
+                text,
+                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            return answer == QMessageBox.StandardButton.Ok
+        box = QMessageBox(QMessageBox.Icon.Warning, title, text, parent=self)
+        accept = box.addButton(accept_label, QMessageBox.ButtonRole.AcceptRole)
+        cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.exec()
+        return box.clickedButton() is accept
+
+    def _confirm_eager_over_budget(self) -> bool:
+        """Ask before loading into memory when the estimate exceeds free memory."""
         strategy = self.resolve_strategy()
         free = "an unknown amount" if strategy.free_bytes is None else self._format_bytes(strategy.free_bytes)
         detail = (
-            f"This eager load needs about {self._format_bytes(strategy.eager_bytes)} and only "
+            f"Loading this into memory needs about {self._format_bytes(strategy.eager_bytes)} and only "
             f"{free} is free.\n\n"
-            "Loading anyway may exhaust memory. Switch Memory to Auto or Lazy to "
-            "load it without holding it all at once."
+            "Loading anyway may exhaust memory. Choose Automatic or Use virtual stack to "
+            "read it plane by plane instead."
         )
         if self._no_one_to_ask():
-            # No dialog to put the question on, so it is not answered on the caller's
-            # behalf. A script driving this widget would otherwise block for ever on a
-            # modal nobody can see.
             self._notify(f"Nothing was loaded. {detail}")
             return False
-        answer = QMessageBox.warning(
-            self,
-            "Not enough memory",
-            detail,
-            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel,
-        )
-        return answer == QMessageBox.StandardButton.Ok
+        return self._ask_warning("Not enough memory", detail, accept_label="Load anyway")
 
     def _lazy_read_over_budget(self) -> bool:
         """The load will be lazy, and what inserting it reads does not fit comfortably.
@@ -3442,55 +3942,33 @@ class ND2ReaderWidget(QWidget):
         detail = (
             f"Putting this selection on screen reads about "
             f"{self._format_bytes(strategy.insert_bytes)} while only {free_text} is free.\n\n"
-            f"A lazy load holds far less afterwards, but it does read this much at once to draw the "
-            f"first slice of each layer. {remedy}"
+            f"A virtual stack holds far less afterwards, but it reads this much at once to draw the "
+            f"first plane of each layer. {remedy}"
         )
         if self._no_one_to_ask():
             self._notify(f"Nothing was loaded. {detail}")
             return False
-        answer = QMessageBox.warning(
-            self,
-            "This may not fit while it loads",
-            detail,
-            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel,
-        )
-        return answer == QMessageBox.StandardButton.Ok
+        return self._ask_warning("This may not fit while it loads", detail, accept_label="Load anyway")
 
     def _confirm_eager_after_lazy_failure(self, whole_file_bytes: int) -> bool:
-        """Ask before reading a whole file that would not open as a Dask array.
-
-        Same shape as ``_confirm_eager_over_budget`` and the same default to Cancel,
-        because it is the same decision: memory is about to be spent that nobody asked
-        to spend. It differs in the figure it quotes. ``asarray()`` reads every
-        position and every channel whatever is ticked, so the number here is the whole
-        file rather than ``strategy.eager_bytes``, which describes the selection.
-
-        Raises ``LazyUnavailableError`` where there is no dialog to put the question
-        on, rather than answering it on the caller's behalf.
-        """
+        """Ask before reading a whole file that could not open as a virtual stack."""
         strategy = self.resolve_strategy()
         free = strategy.free_bytes
         free_text = "free memory could not be read" if free is None else f"{self._format_bytes(free)} is free"
         detail = (
-            f"'{Path(self._path).name}' could not be opened as a Dask array: {self._lazy_failure}\n\n"
-            f"Reading it eagerly means loading the whole file, every position and channel, "
-            f"which is about {self._format_bytes(whole_file_bytes)}. Right now {free_text}."
+            f"'{Path(self._path).name}' could not be opened plane by plane: {self._lazy_failure}\n\n"
+            f"Reading it into memory means the whole file, every position and channel, "
+            f"about {self._format_bytes(whole_file_bytes)}. Right now {free_text}."
         )
 
         if self._no_one_to_ask():
-            # Raised rather than answered: a caller driving the widget from a script is
-            # the one person able to catch it.
             raise LazyUnavailableError(detail.replace("\n\n", " "))
 
-        answer = QMessageBox.warning(
-            self,
-            "This file cannot be read lazily",
+        return self._ask_warning(
+            "This file cannot be read as a virtual stack",
             f"{detail}\n\nLoad it into memory anyway?",
-            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel,
+            accept_label="Load anyway",
         )
-        return answer == QMessageBox.StandardButton.Ok
 
     def _load_into_napari(self) -> None:
         """Slot boundary for Load. Nothing may escape from here.
@@ -3525,16 +4003,28 @@ class ND2ReaderWidget(QWidget):
         # group, so the layers have to be able to name each other. uuid4, because a
         # counter restarts at 1 on a module reload and collides with ids on live layers.
         load_id = new_load_id()
-        added = self._add_planned_layers(planned, load_id, coordinate_mode)
-        if added is None:
-            return
-        self._record_recipes(added, planned, coordinate_mode)
-        entry = for_viewer(self.viewer).add(
-            self._path, self._snapshot(), self._selection_now(), load_id, viewer=self.viewer
-        )
-        entry.resolved_memory = "lazy" if all(is_lazy(layer) for layer in added) else "eager"
-        entry.applied_pairs = frozenset(entry.loaded_pairs(self.viewer))
+        # A press is a fresh request for the default gallery, and the gallery is
+        # off while the list changes and settled once at the end, after the layers
+        # are registered: napari re-tiles on every insert, and a tile holding half
+        # of two positions for the duration of a slow load must never be drawn.
+        tiling_before = display.gallery_tiling(self.viewer)
+        display.on_press(self.viewer)
+        with display.mutating(self.viewer):
+            added = self._add_planned_layers(planned, load_id, coordinate_mode)
+            if added is None:
+                return
+            self._record_recipes(added, planned, coordinate_mode)
+            entry = for_viewer(self.viewer).add(
+                self._path, self._snapshot(), self._selection_now(), load_id, viewer=self.viewer
+            )
+            entry.resolved_memory = "lazy" if all(is_lazy(layer) for layer in added) else "eager"
+            entry.applied_pairs = frozenset(entry.loaded_pairs(self.viewer))
+            entry.lazy_failure = self._lazy_failure
+        tiling_changed = display.gallery_tiling(self.viewer) != tiling_before
         self._check_group_bijection(entry, "loading")
+        display.clamp_sliders_for_new_layers(self.viewer, added)
+        if tiling_changed:
+            self._refit_view_keeping_angles()
         self._after_load(added)
 
     def _record_recipes(self, added: list, planned: list[_PlannedLayer], coordinate_mode: str) -> None:
@@ -3556,7 +4046,12 @@ class ND2ReaderWidget(QWidget):
             )
 
     def _prepare_selection(
-        self, pairs: tuple[tuple[int, int], ...] | None = None, *, already_confirmed: bool = False
+        self,
+        pairs: tuple[tuple[int, int], ...] | None = None,
+        *,
+        already_confirmed: bool = False,
+        sample_contrast_pairs: set[tuple[int, int]] | None = None,
+        existing_channel_contrast: Mapping[int, tuple[float, float]] | None = None,
     ) -> tuple[list, str] | None:
         """Read and build every layer asked for, while the viewer is untouched.
 
@@ -3572,6 +4067,14 @@ class ND2ReaderWidget(QWidget):
                 over-budget dialog here is skipped. Update asks its own question about
                 its own figure, and two dialogs about one press quoting two different
                 numbers is worse than one.
+            sample_contrast_pairs: optional subset of ``(position, channel)`` pairs that
+                should receive initial contrast limits (None gives initial limits to
+                every built pair). Update passes only newly added pairs so existing
+                layers being replaced keep their current contrast limits.
+            existing_channel_contrast: optional mapping from channel index to current
+                viewer contrast limits for channels already loaded in this group. Newly
+                added positions for those channels copy the existing limits directly
+                instead of re-sampling.
 
         Returns:
             ``(planned, coordinate_mode)``, or None when nothing was prepared and the
@@ -3622,11 +4125,17 @@ class ND2ReaderWidget(QWidget):
                     # is ticked, and it is the one step that cannot be taken back once
                     # the machine is out of memory.
                     self._lazy_failure = str(exc).strip() or type(exc).__name__
+                    current_entry = self._entry()
+                    if current_entry is not None:
+                        current_entry.lazy_failure = self._lazy_failure
+                    # Refresh BEFORE asking or raising LazyUnavailableError, so the
+                    # strategy line reflects the failure even headless.
+                    self._update_result_shape_labels()
                     if not self._confirm_eager_after_lazy_failure(whole_file_bytes):
                         self._notify(
-                            "Nothing was loaded. This file cannot be read lazily, and the eager read was declined."
+                            "Nothing was loaded. This file cannot be read as a virtual stack, "
+                            "and loading it into memory was declined."
                         )
-                        self._update_result_shape_labels()
                         return None
                     # Immediately before the materialisation, because this is the step
                     # that spends the memory and cannot be taken back.
@@ -3651,8 +4160,8 @@ class ND2ReaderWidget(QWidget):
         layer_axes = [ax for ax in array_axes if ax != "S"] if is_rgb else list(array_axes)
         if "S" in array_axes and not is_rgb:
             self._notify(
-                f"This file has a sample axis of {self._sizes.get('S', '?')}, which napari cannot show "
-                "as colour. It is loaded as an ordinary axis with its own slider."
+                f"This file stores {self._sizes.get('S', '?')} colour components per pixel; napari can show "
+                "3 or 4 as colour. They are loaded as an extra slider instead."
             )
 
         selected_channels = self._selected_channels()
@@ -3669,7 +4178,7 @@ class ND2ReaderWidget(QWidget):
         planned: list[_PlannedLayer] = []
         # Descending, so the layer napari puts on top is (position 0, channel 0) and the
         # list reads in the same order as the checkboxes. See
-        # napari_nd2._files.load_order for the mapping.
+        # napari_nd2_loader._files.load_order for the mapping.
         wanted = (
             load_order((p, c) for p in selected_positions for c in selected_channels) if pairs is None else list(pairs)
         )
@@ -3693,8 +4202,7 @@ class ND2ReaderWidget(QWidget):
         # OFF THE RADIO, which is the same place `_selection_now` reads it and therefore
         # the same answer the difference engine compares against. The radio and
         # `self._settings.use_physical_scale` are deliberately allowed to disagree:
-        # `_show_entry` puts a row's remembered units back on the radio with every
-        # signal blocked, so that showing a file does not rewrite the viewer's setting.
+        # the radio is a per-file choice and never mutates the viewer's session default.
         # A viewer holding two files can therefore reach radio=pixels with
         # setting=physical, where reading the setting would build a micron layer into a
         # group of pixel layers while the panel reads "Pixels".
@@ -3710,22 +4218,39 @@ class ND2ReaderWidget(QWidget):
                 # while XY are microns, which is not a partial geometry but a wrong one,
                 # and it only becomes visible on a switch to 3D.
                 use_physical = False
-                self._snap_units_to_pixels(
+                self._snap_units_back(
+                    False,
                     f"Loading '{Path(self._path).name}' in pixels instead: this file has no "
-                    f"{'/'.join(uncalibrated)} calibration, and applying microns to the other axes "
-                    "would give the layers one axis in pixels and the rest in microns. The layer "
-                    "metadata records the uncalibrated axes as unknown rather than guessing a size."
+                    f"{'/'.join(uncalibrated)} calibration, and applying micrometres to the other axes "
+                    "would give the layers one axis in pixels and the rest in micrometres.",
                 )
         if use_physical:
             drawn = self._annotation_layers()
             if drawn:
-                # The same warning the µm button raises, because the load does the
-                # same thing.
+                kinds = sorted({_friendly_layer_kind(_layer_kind(layer)) for layer in drawn})
                 self._notify(
-                    f"{len(drawn)} annotation layer(s) are in the viewer and are not transformed "
-                    "with ND2 images. Loading in µm may misalign annotations that belong to one."
+                    f"{len(drawn)} drawn layer{'s' if len(drawn) != 1 else ''} ({', '.join(kinds)}) "
+                    f"{'do' if len(drawn) != 1 else 'does'} not follow the ND2 images when their units change. "
+                    "Loading in micrometres can move an image out from under what was drawn on it."
                 )
 
+        existing_contrast = {int(c): lim for c, lim in (existing_channel_contrast or {}).items()}
+        contrast_targets = set(wanted) if sample_contrast_pairs is None else set(sample_contrast_pairs)
+        lazy_channel_contrast: dict[int, tuple[float, float] | None] = {}
+        if lazy_mode and not is_rgb and contrast_targets:
+            by_pos: dict[int, list[int]] = {}
+            for pos_idx, ch_idx in wanted:
+                if (pos_idx, ch_idx) in contrast_targets and ch_idx not in existing_contrast:
+                    by_pos.setdefault(pos_idx, []).append(ch_idx)
+            if by_pos:
+                try:
+                    lazy_channel_contrast = sampled_positions_contrast_limits(data_src, axes_src, by_pos, rgb=False)
+                except SourceChangedError as exc:
+                    self._notify(str(exc))
+                    return None
+
+        eager_by_channel: dict[int, list[Any]] = {}
+        positions_started: set[int] = set()
         for pos_idx, ch_idx in wanted:
             channels = pos_map.get(pos_idx)
             if not channels:
@@ -3734,13 +4259,22 @@ class ND2ReaderWidget(QWidget):
                 continue
             arr = channels[ch_idx]
 
+            want_contrast = (pos_idx, ch_idx) in contrast_targets and not is_rgb
             if lazy_mode:
                 iso_zoom = [1.0] * len(array_axes)
                 manual_zoom = [1.0] * len(array_axes)
+                contrast = (
+                    existing_contrast[ch_idx]
+                    if want_contrast and ch_idx in existing_contrast
+                    else (lazy_channel_contrast.get(ch_idx) if want_contrast else None)
+                )
             else:
                 if isinstance(arr, da.Array):
                     try:
                         arr = np.asarray(arr.compute())
+                    except SourceChangedError as exc:
+                        self._notify(str(exc))
+                        return None
                     except Exception as exc:
                         # to_dask() builds the array without touching a frame, so a
                         # per-frame decode failure -- a legacy file with no
@@ -3751,10 +4285,16 @@ class ND2ReaderWidget(QWidget):
                         return None
 
                 iso_zoom = self._isotropic_zoom(array_axes, tuple(arr.shape))
-                arr, iso_zoom = self._zoom_with_ram_guard(arr, iso_zoom, iso_order, "Isotropic resample")
+                arr, iso_zoom = self._zoom_with_ram_guard(arr, iso_zoom, iso_order, "Isotropic resize")
 
                 manual_zoom = self._manual_zoom(tuple(arr.shape), array_axes)
-                arr, manual_zoom = self._zoom_with_ram_guard(arr, manual_zoom, manual_order, "Custom shape")
+                arr, manual_zoom = self._zoom_with_ram_guard(arr, manual_zoom, manual_order, "Custom size")
+                if want_contrast and ch_idx in existing_contrast:
+                    contrast = existing_contrast[ch_idx]
+                else:
+                    contrast = None
+                    if want_contrast:
+                        eager_by_channel.setdefault(ch_idx, []).append(arr)
 
             effective_zoom = [a * b for a, b in zip(iso_zoom, manual_zoom, strict=True)]
             # physical_scale is a data contract, not a display value: it is where the
@@ -3778,12 +4318,17 @@ class ND2ReaderWidget(QWidget):
                 applied_scale = (1.0,) * len(layer_axes)
 
             name_parts = [base_name]
-            if "P" in self._axes:
-                pos_name = self._position_names[pos_idx] if pos_idx < len(self._position_names) else f"pos{pos_idx}"
+            pos_name = self._position_names[pos_idx] if pos_idx < len(self._position_names) else f"pos{pos_idx}"
+            if "P" in self._axes or raw_position_name(pos_idx, pos_name):
                 name_parts.append(pos_name)
             if "C" in self._axes:
                 name_parts.append(labels[ch_idx] if ch_idx < len(labels) else f"ch{ch_idx}")
 
+            # The first layer planned for a position is the first added and lands
+            # lowest in the list, so it is that composite's base. Provisional: the
+            # base is re-derived once the whole press is in.
+            shown = display_defaults(self._colormaps, ch_idx, base=pos_idx not in positions_started, rgb=bool(is_rgb))
+            positions_started.add(pos_idx)
             planned.append(
                 _PlannedLayer(
                     data=arr,
@@ -3794,9 +4339,25 @@ class ND2ReaderWidget(QWidget):
                     physical_scale=physical_scale,
                     position_index=pos_idx,
                     channel_index=ch_idx,
+                    blending=shown["blending"],
+                    colormap=shown.get("colormap", ""),
+                    contrast_limits=contrast,
                 )
             )
             self._maybe_note_volume_texture_limit(tuple(arr.shape))
+
+        if eager_by_channel and not is_rgb:
+            pooled_eager = sampled_channel_contrast_limits(eager_by_channel, array_axes, rgb=False)
+            planned = [
+                spec._replace(contrast_limits=pooled_eager.get(spec.channel_index))
+                if (
+                    spec.contrast_limits is None
+                    and (spec.position_index, spec.channel_index) in contrast_targets
+                    and spec.channel_index in pooled_eager
+                )
+                else spec
+                for spec in planned
+            ]
 
         expected = len(wanted)
         if len(planned) < expected:
@@ -3829,13 +4390,17 @@ class ND2ReaderWidget(QWidget):
         selection_before = self._remember_selection()
         try:
             for spec in planned:
+                units = self._units_for_spec(spec, coordinate_mode == "physical")
                 layer = self.viewer.add_image(
                     spec.data,
                     name=spec.name,
                     scale=spec.scale,
+                    units=units,
                     axis_labels=list(spec.axis_labels),
                     rgb=spec.rgb,
+                    **self._display_kwargs(spec),
                 )
+                apply_contrast_limits_range(layer)
                 added.append(layer)
                 self._stamp_layer(layer, spec, load_id, coordinate_mode)
         except Exception as exc:
@@ -3853,7 +4418,7 @@ class ND2ReaderWidget(QWidget):
                 else f"{remaining} could not be removed and are still there."
             )
             self._notify(
-                f"'{Path(self._path).name}' could not be loaded: {type(exc).__name__}: {exc}. "
+                f"'{Path(self._path).name}' could not be loaded: {exc}. "
                 f"{removed} of {len(planned)} layers had been added and were removed again, {tail}"
             )
             _suppressed(f"add layer {len(added)} of {len(planned)}", exc)
@@ -3970,11 +4535,13 @@ class ND2ReaderWidget(QWidget):
             applied_pairs=shown.applied_pairs if shown is not None else frozenset(),
         )
         mode = self.resolve_strategy().mode
+        uncalibrated = tuple(_uncalibrated_axes(self._voxel_um, self._layer_axes()))
         return plan_update(
             entry,
             self.viewer,
             lazy_wanted=mode == "lazy",
             wanted=self._wanted_state(mode),
+            uncalibrated_axes=uncalibrated,
         )
 
     #: Fraction of free memory an update's ADDITIONAL allocation may reach before the
@@ -3986,16 +4553,13 @@ class ND2ReaderWidget(QWidget):
         """The estimate, built from what the layers will be rather than what the file is.
 
         None when it cannot be worked out at all, which is not the same answer as zero
-        bytes. Nothing reaches this with an unusable ``_sizes``, because ``_axes`` is
-        the key list of ``_sizes`` and a cleared ``_sizes`` clears the path with it, so
-        ``_apply_update`` returns before this on ``entry is None``. It says so anyway,
-        because the caller acts on the number and zero means "admit".
+        bytes. Works even before a file has a row in ``FileList`` (resident = 0).
         """
-        entry = self._entry()
-        if entry is None or not self._sizes:
+        if not self._sizes:
             return None
+        entry = self._entry()
         prepared = set(plan.add) | set(plan.replace)
-        present = entry.loaded_pairs(self.viewer)
+        present = entry.loaded_pairs(self.viewer) if entry is not None else {}
         lazy = self._use_dask_for_load()
         # What the prepared layers will actually be, resample and all: the file's own
         # shape describes something about to be interpolated and reads far too low.
@@ -4113,39 +4677,25 @@ class ND2ReaderWidget(QWidget):
         else:
             _prepare, resident, peak = self._update_peak_bytes(plan)
             detail = (
-                f"This update's estimated additional peak is {self._format_bytes(added)} on top of "
-                f"what is already loaded, and {self._format_bytes(free)} is free. While it runs the "
-                f"process holds an estimated {self._format_bytes(peak)}, because the new layers are "
-                f"prepared beside the {self._format_bytes(resident)} of pixels the layers already "
-                "there hold in memory, before any of it is let go.\n\nThose figures are computed "
-                "from the shapes rather than measured, and the real peak can fall either side of "
-                "them."
+                f"This update needs up to {self._format_bytes(added)} more than now on top of "
+                f"what is already loaded, and {self._format_bytes(free)} is free. While it runs "
+                f"napari holds an estimated {self._format_bytes(peak)}, because the new layers are "
+                f"prepared beside the {self._format_bytes(resident)} of pixels already loaded, "
+                "before any of it is let go.\n\nThose figures are estimated from the image sizes "
+                "rather than measured, and the real total can fall either side of them."
             )
         if self._no_one_to_ask():
             self._notify(f"Nothing was updated. {detail}")
             return False
-        answer = QMessageBox.warning(
-            self,
+        return self._ask_warning(
             "This update may not fit in memory",
             f"{detail}\n\nGo ahead anyway?",
-            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel,
+            accept_label="Load anyway",
         )
-        return answer == QMessageBox.StandardButton.Ok
 
     def _update_peak_line(self, plan: UpdatePlan) -> str:
-        """What the update holds at once, which is not what a load holds.
-
-        Prepare-first means the new arrays and the old ones exist together, so the
-        figure is their sum. Saying only what the new ones cost understates an eager
-        reload of a group by exactly the size of the group.
-
-        An ESTIMATE, and it says so, because it is not a bound in either direction: the
-        arithmetic reads a little under the real peak on most presses and well over it
-        on a Cubic downsample, and "holds at least" would be false for the second kind.
-        """
-        entry = self._entry()
-        if entry is None or plan.blocked or not plan:
+        """What the update holds at once, in plain language."""
+        if not self._path or plan.blocked or not plan:
             return ""
         figures = self._update_peak_bytes(plan)
         if figures is None:
@@ -4154,19 +4704,18 @@ class ND2ReaderWidget(QWidget):
         if not peak:
             return ""
         return (
-            f" Estimated additional peak {self._format_bytes(prepare)} while it runs, beside "
-            f"{self._format_bytes(resident)} of pixels already in memory, for an estimated "
-            f"{self._format_bytes(peak)} at once. Computed from the shapes, not measured."
+            f" While it runs napari needs up to {self._format_bytes(prepare)} more than now, "
+            f"{self._format_bytes(peak)} in all beside the {self._format_bytes(resident)} already loaded. "
+            "Estimated from the image sizes, not measured."
         )
 
     def _refresh_update_button(self) -> None:
-        """The preview under the button, and whether the button can be pressed.
-
-        Disabled with the reason on screen rather than disabled in silence. A control
-        that cannot be pressed and does not say why reads as broken.
-        """
+        """The preview under the main button, its Load/Update label, and enabled state."""
         if self._update_button is None or self._batching:
             return
+        shown = self._entry()
+        loaded = shown is not None and shown.is_loaded(self.viewer)
+        self._update_button.setText("Update" if loaded else "Load")
         plan = self._current_plan()
         self._update_button.setEnabled(not plan.blocked and bool(plan))
         self._update_preview_label.setText(plan.summary() + self._update_peak_line(plan))
@@ -4194,23 +4743,35 @@ class ND2ReaderWidget(QWidget):
 
     def _apply_update(self) -> None:
         """Prepare everything, then add, then swap in place, then remove."""
-        entry = self._entry(create=True)
-        if entry is None:
+        if not self._path:
             self._notify("Nothing to update: open an ND2 file first.")
             return
-        entry.selection = self._selection_now()
+        wanted_selection = self._selection_now()
+        existing = self._entry(create=False)
+        probe = FileEntry(
+            path=self._path,
+            snapshot=dict(existing.snapshot) if existing is not None else {},
+            selection=wanted_selection,
+            load_id=existing.load_id if existing is not None else None,
+            applied_pairs=existing.applied_pairs if existing is not None else frozenset(),
+        )
         mode = self.resolve_strategy().mode
+        uncalibrated = tuple(_uncalibrated_axes(self._voxel_um, self._layer_axes()))
         plan = plan_update(
-            entry,
+            probe,
             self.viewer,
             lazy_wanted=mode == "lazy",
             wanted=self._wanted_state(mode),
+            uncalibrated_axes=uncalibrated,
         )
         if plan.blocked:
-            self._notify(plan.blocked)
+            if uncalibrated and wanted_selection.units == "physical":
+                self._snap_units_back(False, plan.blocked)
+            else:
+                self._notify(plan.blocked)
             return
 
-        present = entry.loaded_pairs(self.viewer)
+        present = probe.loaded_pairs(self.viewer)
         taken = list(plan.conflict)
         # Someone ran layer.data = processed in the console, and that array is theirs
         # from that moment. Name, order and display settings are still the panel's to
@@ -4230,15 +4791,29 @@ class ND2ReaderWidget(QWidget):
                 f"{'was' if count == 1 else 'were'} left alone too, rather than ending up on a different "
                 f"footing from it. Delete {'that layer' if one else 'those layers'} from the layer list "
                 "and press Update again. Unticking the channel does not do it, because this plugin "
-                "does not throw away an array that has taken the place of one it loaded."
+                "does not throw away an image that has taken the place of one it loaded."
             )
+            # Never leave a refused units mode on the radio or in the row, and
+            # never mutate the viewer's session default on a per-file refusal.
+            non_replaced = [
+                layer
+                for layer in (existing.layers(self.viewer) if existing is not None else [])
+                if not registry.data_replaced(self.viewer, layer)
+            ]
+            phys_n, px_n = self._group_unit_counts(non_replaced)
+            if wanted_selection.units == "physical" and px_n and not phys_n:
+                wanted_selection = replace(wanted_selection, units="pixel")
+                self._set_units_radio(False, sync_row=True)
+            elif wanted_selection.units == "pixel" and phys_n and not px_n:
+                wanted_selection = replace(wanted_selection, units="physical")
+                self._set_units_radio(True, sync_row=True)
         elif taken and not plan:
             self._notify(
                 f"{names} {'holds' if one else 'hold'} data this plugin did not put there, so "
                 f"{'it was' if one else 'they were'} left exactly as {'it is' if one else 'they are'} "
                 "and nothing else was asked for. Delete "
                 f"{'that layer' if one else 'those layers'} from the layer list to be rid of "
-                f"{'it' if one else 'them'}: unticking a channel does not, because throwing an array "
+                f"{'it' if one else 'them'}: unticking a channel does not, because throwing an image "
                 "away is worse than writing over it."
             )
             return
@@ -4256,7 +4831,7 @@ class ND2ReaderWidget(QWidget):
                 these = ", ".join(sorted(f"'{present[pair].name}'" for pair in refused))
                 only = len(refused) == 1
                 escape = (
-                    f" Unticking did not take {these} away, because throwing an array away is worse than "
+                    f" Unticking did not take {these} away, because throwing an image away is worse than "
                     f"writing over it. Delete {'that layer' if only else 'those layers'} from the layer "
                     f"list to be rid of {'it' if only else 'them'}."
                 )
@@ -4303,14 +4878,41 @@ class ND2ReaderWidget(QWidget):
                 say_what_became_of_the_rest(False)
                 return
 
-            # Bumped before the reading starts. A slow update that finishes after a
-            # newer one has begun must not write, and this is how it finds out.
-            entry.generation += 1
-            generation = entry.generation
+            # Bumped before the reading starts when a row already exists. A slow
+            # update that finishes after a newer one has begun must not write, and
+            # this is how it finds out. When no row exists yet, creating it is
+            # deferred until preparation succeeds so a refused load never leaves a
+            # stray empty row in the list.
+            generation = 0
+            if existing is not None:
+                existing.generation += 1
+                generation = existing.generation
 
             pairs = tuple(load_order(set(plan.add) | set(plan.replace)))
             if pairs:
-                prepared = self._prepare_selection(pairs=pairs, already_confirmed=True)
+                remove_set = set(plan.remove)
+                existing_channel_contrast: dict[int, tuple[float, float]] = {}
+                for (_pos_idx, ch_idx), layer in sorted(
+                    present.items(), key=lambda item: (item[0] in remove_set, item[0])
+                ):
+                    if ch_idx in existing_channel_contrast:
+                        continue
+                    if getattr(layer, "rgb", False) or registry.data_replaced(self.viewer, layer):
+                        continue
+                    limits = getattr(layer, "contrast_limits", None)
+                    if limits is not None and len(limits) == 2:
+                        try:
+                            lo, hi = float(limits[0]), float(limits[1])
+                        except (TypeError, ValueError):
+                            continue
+                        if np.isfinite(lo) and np.isfinite(hi) and lo < hi:
+                            existing_channel_contrast[ch_idx] = (lo, hi)
+                prepared = self._prepare_selection(
+                    pairs=pairs,
+                    already_confirmed=True,
+                    sample_contrast_pairs=set(plan.add),
+                    existing_channel_contrast=existing_channel_contrast,
+                )
                 if prepared is None:
                     say_what_became_of_the_rest(False)
                     return
@@ -4321,10 +4923,35 @@ class ND2ReaderWidget(QWidget):
                 # control the plan was computed off.
                 planned, coordinate_mode = [], "physical" if self._units_physical_radio.isChecked() else "pixel"
 
-            if entry.generation != generation:
-                self._stale_update(entry, generation)
+            if existing is not None and existing.generation != generation:
+                self._stale_update(existing, generation)
                 return
-            outcome = self._commit_update(entry, plan, planned, coordinate_mode, present, generation)
+
+            entry = existing if existing is not None else self._entry(create=True)
+            if entry is None:
+                say_what_became_of_the_rest(False)
+                return
+            if existing is None:
+                entry.generation += 1
+                generation = entry.generation
+            entry.selection = replace(wanted_selection, units=coordinate_mode)
+            entry.lazy_failure = self._lazy_failure
+
+            # The gallery is off while the list changes and settled once at the
+            # end, with every added layer adopted: napari re-tiles on every insert.
+            tiling_before = display.gallery_tiling(self.viewer)
+            display.on_press(self.viewer)
+            with display.mutating(self.viewer):
+                outcome, added, rescaled = self._commit_update(
+                    entry, plan, planned, coordinate_mode, present, generation
+                )
+            tiling_changed = display.gallery_tiling(self.viewer) != tiling_before
+            if added:
+                display.clamp_sliders_for_new_layers(self.viewer, added)
+            if rescaled or tiling_changed:
+                self._refit_view_keeping_angles()
+            if added or rescaled:
+                self._update_layer_state_label()
             if outcome is not None:
                 # None is the stale case, which says nothing on purpose: a newer press
                 # is the one that counts and this one has no outcome to describe.
@@ -4352,7 +4979,7 @@ class ND2ReaderWidget(QWidget):
         coordinate_mode: str,
         present: dict,
         generation: int,
-    ) -> bool | None:
+    ) -> tuple[bool | None, list, int]:
         """The three phases, in the one order that can be taken back.
 
         Add first, then swap, then remove. Removal is last because it is the one step
@@ -4360,16 +4987,21 @@ class ND2ReaderWidget(QWidget):
         list and its display settings are gone. Everything before it rolls back, so a
         failure while adding or swapping leaves the viewer as it was.
 
-        Returns True where the apply went through IN FULL, False where it was rolled
-        back or covered less than the plan named, and None where a newer press overtook
-        this one. The caller has a sentence to finish that depends on which it was, and
-        a read that comes back short adds nothing, so it is not a True.
+        Returns ``(outcome, added, rescaled)`` where ``outcome`` is True when the apply
+        went through IN FULL, False when rolled back or shorter than planned, and None
+        when a newer press overtook this one.
         """
         load_id = entry.load_id or new_load_id()
         by_pair = {(spec.position_index, spec.channel_index): spec for spec in planned}
         added: list = []
         swapped: list[tuple] = []
+        replaced_layers: list = []
         vanished: list = []
+        rescaled = 0
+        dims = getattr(self.viewer, "dims", None)
+        step_before = None
+        with contextlib.suppress(Exception):
+            step_before = None if dims is None else tuple(int(value) for value in dims.current_step)
         # Pairs the plan named that this press could not act on, because the read came
         # back without them. A press that did less than the plan asked has not "gone
         # through".
@@ -4410,34 +5042,53 @@ class ND2ReaderWidget(QWidget):
                     # describing a layer that is gone.
                     vanished.append(pair)
                     continue
-                swapped.append((layer, layer.data))
+                current_scale = getattr(layer, "scale", None)
+                was_scale = () if current_scale is None else tuple(float(v) for v in current_scale)
+                was_units = getattr(layer, "units", None)
+                was_metadata = dict(getattr(layer, "metadata", {}) or {})
+                swapped.append((layer, layer.data, was_scale, was_units, was_metadata))
                 # The layer object stays. Only what it holds changes, so every display
-                # property set on it survives.
+                # property set on it survives (including the recorded blending/colormap
+                # so automatic base management stays intact without overriding hand edits).
                 layer.data = spec.data
                 layer.scale = spec.scale
                 registry.note_data(self.viewer, layer, spec.data)
-                self._stamp_layer(layer, spec, load_id, coordinate_mode)
+                self._stamp_layer(layer, spec, load_id, coordinate_mode, preserve_display=True)
+                target_scale = tuple(float(v) for v in spec.scale)
+                rescaled += int(was_scale != target_scale)
+                replaced_layers.append(layer)
                 recipes.append((layer, self._recipe_for(spec, coordinate_mode, _strategy_of(layer))))
         except Exception as exc:
             self._batching = False
-            for layer, previous in reversed(swapped):
+            for layer, previous, was_scale, was_units, was_metadata in reversed(swapped):
                 with contextlib.suppress(Exception):
                     layer.data = previous
+                if was_scale:
+                    with contextlib.suppress(Exception):
+                        layer.scale = was_scale
+                if was_units is not None:
+                    with contextlib.suppress(Exception):
+                        layer.units = was_units
+                with contextlib.suppress(Exception):
+                    layer.metadata = was_metadata
+                with contextlib.suppress(Exception):
                     registry.note_data(self.viewer, layer, previous)
             removed = self._roll_back(added)
+            if (swapped or removed) and step_before is not None:
+                self._restore_slider(dims, step_before)
             self._restore_selection(selection_before)
             if isinstance(exc, _StaleUpdate):
                 self._stale_update(entry, generation)
-                return None
+                return None, [], 0
             self._notify(
-                f"'{Path(self._path).name}' could not be updated: {type(exc).__name__}: {exc}. "
+                f"'{Path(self._path).name}' could not be updated: {exc}. "
                 f"{removed} of {len(added)} new layers were taken back and {len(swapped)} were put back, "
                 "so the viewer is as it was."
             )
             _suppressed(f"update '{Path(self._path).name}'", exc)
             self._refresh_annotation_warning()
             self._update_layer_state_label()
-            return False
+            return False, [], 0
 
         #: Pairs THIS press took out of the viewer, which is the only thing allowed to
         #: take a pair out of `entry.applied_pairs`. Declared before the `try` so the
@@ -4524,6 +5175,11 @@ class ND2ReaderWidget(QWidget):
                     "Everything else this update asked for was done."
                 )
 
+            if replaced_layers:
+                self._sync_layer_units(replaced_layers, coordinate_mode == "physical")
+                if rescaled:
+                    self._restore_slider(dims, step_before)
+
             if plan.transform:
                 # The pixels are right and only the geometry moves, so this reads no
                 # file and rebuilds nothing. The whole group or none of it: a file
@@ -4557,20 +5213,8 @@ class ND2ReaderWidget(QWidget):
                     did.append(f"{len(swapped)} reloaded")
                 if gone:
                     did.append(f"{gone} removed")
-                rest = f" The rest of the press went through: {_joined(did)}." if did else " Nothing was changed."
+                rest = f" The rest of the update went through: {_joined(did)}." if did else " Nothing was changed."
                 if uncalibrated or blocked:
-                    # Refused whole, said out loud, and the radio goes back to what was
-                    # really applied, because a lit µm radio over pixel layers is the
-                    # panel describing layers that do not exist. No recipe is written,
-                    # so the next press still offers the change rather than believing it
-                    # was made.
-                    #
-                    # The last clause says what THIS press did, and the press has
-                    # already added, swapped and removed by now, so the button's tail
-                    # of "Nothing was changed" would be false here.
-                    #
-                    # The plan named these pairs and this press did not act on them, so
-                    # it did less than it was asked, the same as a short read.
                     short.extend(plan.transform)
                     name = _group_source_name(moved)
                     why = (
@@ -4578,26 +5222,18 @@ class ND2ReaderWidget(QWidget):
                         if uncalibrated
                         else self._untransformable_refusal(name, physical, blocked)
                     )
-                    # Back to what the group is actually in, which for a refused switch
-                    # is the direction the press did NOT ask for: the array check above
-                    # is not conditional on which way the press was going, and a group
-                    # in microns whose switch to pixels is refused must be left showing
-                    # microns.
-                    self._snap_units_to(not physical, f"{why} The coordinate mode was left as it was.{rest}")
+                    self._snap_units_back(not physical, f"{why} The units were left as they were.{rest}")
                 else:
                     try:
-                        self._apply_coordinate_mode(moved, physical=physical, recipes=True)
+                        _changed, transform_rescaled = self._apply_coordinate_mode(
+                            moved, physical=physical, recipes=True
+                        )
+                        rescaled += transform_rescaled
                     except _CoordinateChangeFailed as failure:
-                        # Every layer is back where it was by the time this is caught,
-                        # so this refusal ends the same way the preflight's does.
-                        # Caught HERE rather than let out: the slot boundary above
-                        # phrases whatever reaches it as "could not be read as an ND2
-                        # file", and this press read no file.
                         short.extend(plan.transform)
-                        self._snap_units_to(
+                        self._snap_units_back(
                             not physical,
-                            f"{failure.sentence(_group_source_name(moved))}"
-                            f" The coordinate mode was left as it was.{rest}",
+                            f"{failure.sentence(_group_source_name(moved))} The units were left as they were.{rest}",
                         )
                         _suppressed(f"set this group to {failure.mode_name}", failure.cause)
                     else:
@@ -4637,7 +5273,7 @@ class ND2ReaderWidget(QWidget):
         # False where the press covered less than the plan named, whether the read came
         # back short or a layer was deleted while it ran. Both already say so
         # themselves, and this is what stops a second sentence claiming the opposite.
-        return not (short or vanished)
+        return not (short or vanished), added, rescaled
 
     def _check_group_bijection(self, entry, what: str) -> None:
         """After a mutation, say whether the group still describes itself.
@@ -4679,6 +5315,20 @@ class ND2ReaderWidget(QWidget):
                     recipeless.append(name)
             twice = {pair: names for pair, names in pairs.items() if len(names) > 1}
             if not (twice or unpaired or recipeless):
+                return
+            if unpaired and not (twice or recipeless):
+                # A record somebody cleared is not a defect of this plugin: the
+                # preview said so before the press and Update left the layer as
+                # it was. Said once more here, without asking for a bug report.
+                count = len(unpaired)
+                one = count == 1
+                self._notify(
+                    f"After {what} '{Path(self._path).name}': {count} layer{'' if one else 's'} of this file "
+                    f"{'has' if one else 'have'} lost {'its' if one else 'their'} description "
+                    f"({_joined(sorted(unpaired))}) and {'was' if one else 'were'} left as "
+                    f"{'it is' if one else 'they are'}. Delete {'it' if one else 'them'} from the layer list and "
+                    "press Update to load the channel again."
+                )
                 return
             troubles = []
             if twice:
@@ -4723,13 +5373,17 @@ class ND2ReaderWidget(QWidget):
         standing = entry.loaded_pairs(self.viewer).get(pair)
         if standing is not None:
             raise _PairAlreadyLoaded(pair, str(getattr(standing, "name", "?")))
+        units = self._units_for_spec(spec, coordinate_mode == "physical")
         layer = self.viewer.add_image(
             spec.data,
             name=spec.name,
             scale=spec.scale,
+            units=units,
             axis_labels=list(spec.axis_labels),
             rgb=spec.rgb,
+            **self._display_kwargs(spec),
         )
+        apply_contrast_limits_range(layer)
         self._stamp_layer(layer, spec, load_id, coordinate_mode)
         index = insertion_index(self.viewer, entry, (spec.position_index, spec.channel_index))
         if index is not None:
@@ -4740,7 +5394,31 @@ class ND2ReaderWidget(QWidget):
         registry.adopt(self.viewer, load_id, [layer], snapshot=self._snapshot())
         return layer
 
-    def _stamp_layer(self, layer, spec: _PlannedLayer, load_id: str, coordinate_mode: str) -> None:
+    @staticmethod
+    def _units_for_spec(spec: _PlannedLayer, physical: bool) -> tuple[str, ...]:
+        """Axis units passed directly to ``add_image`` so layers enter with matching units."""
+        unit = "um" if physical else "pixel"
+        ndim = len(spec.scale)
+        axes = tuple(spec.axis_labels)
+        stored = tuple(spec.physical_scale)
+        if len(axes) == ndim and len(stored) == ndim:
+            return tuple(
+                unit if ax in _SPATIAL_AXES and size is not None else "pixel"
+                for ax, size in zip(axes, stored, strict=True)
+            )
+        if len(axes) == ndim:
+            return tuple(unit if ax in _SPATIAL_AXES else "pixel" for ax in axes)
+        return tuple([unit] * ndim)
+
+    def _stamp_layer(
+        self,
+        layer,
+        spec: _PlannedLayer,
+        load_id: str,
+        coordinate_mode: str,
+        *,
+        preserve_display: bool = False,
+    ) -> None:
         """Write the per-layer record. Shared by Load and by Update.
 
         Always keeps the physical voxel scale on the layer, even while it is displayed
@@ -4748,10 +5426,24 @@ class ND2ReaderWidget(QWidget):
 
         Description, never a credential. Ownership is decided by identity in the
         registry, because napari copies this dict verbatim into a duplicated or split
-        layer.
+        layer. When ``preserve_display`` is True (in-place reload), keep the layer's
+        existing recorded blending and colormap rather than overwriting them with the
+        provisional plan values.
         """
         layer_metadata = dict(getattr(layer, "metadata", {}) or {})
+        existing_record = layer_metadata.get(METADATA_KEY)
+        if preserve_display and isinstance(existing_record, dict):
+            blending = str(existing_record.get("blending", ""))
+            colormap = str(existing_record.get("colormap", ""))
+        else:
+            blending = spec.blending
+            colormap = spec.colormap
         layer_metadata["physical_scale"] = spec.physical_scale
+        pos_label = (
+            self._position_names[spec.position_index]
+            if spec.position_index < len(self._position_names)
+            else f"pos{spec.position_index}"
+        )
         layer_metadata[METADATA_KEY] = LayerRecord(
             load_id=load_id,
             source_path=self._path,
@@ -4761,8 +5453,22 @@ class ND2ReaderWidget(QWidget):
             channel_name=(
                 str(self._channel_names[spec.channel_index]) if spec.channel_index < len(self._channel_names) else ""
             ),
+            blending=blending,
+            colormap=colormap,
+            position_name=raw_position_name(spec.position_index, pos_label),
+            acquisition=layer_acquisition_metadata(self._channel_acquisition, spec.channel_index, self._text_info),
         ).as_dict()
         layer.metadata = layer_metadata
+
+    @staticmethod
+    def _display_kwargs(spec: _PlannedLayer) -> dict:
+        """The blending, colour, and contrast limits a layer is added with. RGB keeps its own."""
+        kwargs: dict[str, Any] = {"blending": spec.blending}
+        if spec.colormap and not spec.rgb:
+            kwargs["colormap"] = spec.colormap
+        if spec.contrast_limits is not None and not spec.rgb:
+            kwargs["contrast_limits"] = spec.contrast_limits
+        return kwargs
 
     def _snapshot(self) -> dict:
         """What the file said, kept so the widget can be refilled without reopening it."""
@@ -4777,6 +5483,12 @@ class ND2ReaderWidget(QWidget):
             "dtype": str(np.dtype(self._dtype)),
             "is_rgb": bool(self._file_is_rgb),
             "dask_chunk": self._dask_chunk,
+            "channel_emission_nm": list(self._channel_emission_nm),
+            "channel_colors": [None if color is None else list(color) for color in self._channel_colors],
+            "channel_acquisition": [
+                {**entry, "modality": list(entry.get("modality") or [])} for entry in self._channel_acquisition
+            ],
+            "text_info": dict(self._text_info),
         }
 
     def _remember_selection(self) -> tuple[list, object]:
@@ -4837,10 +5549,9 @@ class ND2ReaderWidget(QWidget):
         ``active``. The units control does not need it widened, because it resolves a
         whole load group from any one layer.
 
-        Grid mode is not touched. A stride computed from the layers one Load added is
-        only right while those are the only layers there: napari indexes the whole list
-        from zero, so anything already in the viewer shifts every tile, deleting one
-        shifts them again, and a second file tiles by the first file's channel count.
+        Grid mode is settled by ``_display.refresh`` at the end of the press, not
+        here: several positions of a file become a gallery, one composite per tile,
+        and the stride follows the composite rather than this one press.
         """
         if not added:
             return
@@ -4866,11 +5577,11 @@ class ND2ReaderWidget(QWidget):
             return
 
         self._volume_note_shown = True
+        z, y, x = shape[-3:]
         self._notify(
-            f"This volume is {shape[-3:]}, larger than the GPU's 3D texture limit "
-            f"of {limit}. napari will render it at reduced detail in 3D view; the "
-            "loaded data is unchanged. Use Resample on load -> Custom shape if you want "
-            "a smaller array."
+            f"This stack ({z} slices × {y} × {x} pixels) is larger than the graphics card can show in 3D "
+            f"at full detail ({limit} on a side). napari shows it at reduced detail in the 3D view; "
+            "the data is unchanged. To make it smaller, use Advanced: resize the image."
         )
 
 

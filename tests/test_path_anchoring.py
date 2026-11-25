@@ -14,8 +14,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-import napari_nd2._widget as widget_module
-from napari_nd2._widget import ND2ReaderWidget
+import napari_nd2_loader._widget as widget_module
+from napari_nd2_loader._widget import ND2ReaderWidget
 
 from ._fakes import FakeViewer, make_nd2_class, patch_nd2_file
 
@@ -110,7 +110,10 @@ def test_a_symlink_is_stored_as_the_link_and_not_as_its_target(qtbot, monkeypatc
     real = tmp_path / "real.nd2"
     real.write_bytes(b"")
     link = tmp_path / "link.nd2"
-    link.symlink_to(real)
+    try:
+        link.symlink_to(real)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks are unavailable in this environment: {exc}")
     widget, _ = _widget(qtbot, monkeypatch)
     widget._notify = lambda _m: None
 
