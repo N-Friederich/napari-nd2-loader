@@ -7,7 +7,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-## [0.1.0] - unreleased
+## [0.1.0] - 2026-11-26
 
 First release (renamed from `napari-nd2` to `napari-nd2-loader` / `napari_nd2_loader`
 with panel title **ND2 Loader** prior to publication to avoid colliding with the

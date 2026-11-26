@@ -43,7 +43,7 @@ version: 0.1.0
 # takes the record's version from the git tag -- `version` and `date-released`
 # were dropped from its CFF schema in 2022. They are here for GitHub's "Cite
 # this repository" button and for anyone reading the file.
-date-released: "2026-08-18"
+date-released: "2026-11-26"
 # The concept DOI goes in after Zenodo archives the first release -- the concept
 # DOI, which resolves to the newest version, not the per-version one. It cannot
 # be reserved in advance through the GitHub integration, so it is absent for
