@@ -404,8 +404,23 @@ class TestReviewEdgeCasesAndRegressions:
         # Named checkboxes remain distinguishable and preserve suffixes
         shown_odd = [widget._position_checkboxes[i].text() for i in range(1, 10, 2)]
         assert len(set(shown_odd)) == len(shown_odd)
-        assert shown_odd[0].endswith("A1")
-        assert shown_odd[1].endswith("A3")
+        # How much of the name fits depends on the platform font, so check the
+        # invariants rather than a fixed suffix: the index stays whole, any cut is
+        # marked with "..." and keeps the name's end, and the tooltip has it all.
+        for i in range(1, 10, 2):
+            box = widget._position_checkboxes[i]
+            name = f"Well_A{i}"
+            head = f"pos{i} \u00b7 "
+            shown = box.text()
+            assert box.toolTip() == f"{head}{name}"
+            if shown == f"pos{i}...":
+                continue
+            assert shown.startswith(head)
+            rest = shown[len(head):]
+            if rest != name:
+                assert "..." in rest
+                tail = rest.rsplit("...", 1)[1]
+                assert tail and name.endswith(tail)
 
     def test_ampersand_in_position_name_escaped_without_mnemonic(self, monkeypatch, tmp_path, qtbot) -> None:
         data = np.arange(2 * 4 * 4, dtype=np.uint16).reshape(2, 4, 4)
