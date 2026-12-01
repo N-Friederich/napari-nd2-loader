@@ -7,6 +7,8 @@
 [![codecov](https://codecov.io/gh/N-Friederich/napari-nd2-loader/graph/badge.svg)](https://codecov.io/gh/N-Friederich/napari-nd2-loader)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![pre-commit](https://img.shields.io/badge/pre--commit-enabled-brightgreen?logo=pre-commit)](https://github.com/pre-commit/pre-commit)
+[![napari hub](https://img.shields.io/endpoint?url=https://api.napari-hub.org/shields/napari-nd2-loader)](https://napari-hub.org/plugins/napari-nd2-loader)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24570237.svg)](https://doi.org/10.5281/zenodo.24570237)
 
 A [napari](https://napari.org) plugin for Nikon `.nd2` microscopy files, built
 on [`nd2`](https://pypi.org/project/nd2/). Inspect channels, positions, spacing,
@@ -239,12 +241,10 @@ If napari-nd2-loader is useful in published work, please cite it using
   title   = {napari-nd2-loader},
   year    = {2026},
   version = {0.1.0},
+  doi     = {10.5281/zenodo.24570237},
   url     = {https://github.com/N-Friederich/napari-nd2-loader}
 }
 ```
-
-A Zenodo concept DOI will be added here and to `CITATION.cff` once the first
-release is archived.
 
 ## Acknowledgements
 

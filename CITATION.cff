@@ -10,7 +10,6 @@ authors:
   - family-names: Kohle
     given-names: Philip
     affiliation: Karlsruhe Institute of Technology
-    # orcid: https://orcid.org/0000-0000-0000-0000
   - family-names: Wellhäusser
     given-names: Mona
     affiliation: Karlsruhe Institute of Technology
@@ -23,10 +22,6 @@ authors:
     given-names: Ralf
     affiliation: Karlsruhe Institute of Technology
     orcid: https://orcid.org/0000-0001-9100-5496
-# ORCIDs are commented out rather than filled with zeros on purpose. A zeroed
-# ORCID is syntactically valid, so every validator accepts it and it travels
-# into the Zenodo record as if it were real. Uncomment a line and put the real
-# identifier in; leave it out entirely if there is none.
 abstract: >-
   A napari plugin for reading Nikon ND2 files through an interactive dock panel,
   with per-channel and per-position selection, virtual-stack or in-memory
@@ -37,24 +32,13 @@ repository-code: https://github.com/N-Friederich/napari-nd2-loader
 url: https://github.com/N-Friederich/napari-nd2-loader
 license: Apache-2.0
 version: 0.1.0
-# Must equal the date the vX.Y.Z tag is pushed, and the release workflow refuses
-# to publish when the two disagree. Not for Zenodo's sake: Zenodo reads only
-# title, abstract, authors, keywords, license and message from this file, and
-# takes the record's version from the git tag -- `version` and `date-released`
-# were dropped from its CFF schema in 2022. They are here for GitHub's "Cite
-# this repository" button and for anyone reading the file.
+# Set by scripts/bump_version.py; must match the date of the release tag.
 date-released: "2026-11-26"
-# The concept DOI goes in after Zenodo archives the first release -- the concept
-# DOI, which resolves to the newest version, not the per-version one. It cannot
-# be reserved in advance through the GitHub integration, so it is absent for
-# 0.1.0 and no value is invented here. Uncomment both blocks and fill in the
-# same value; see RELEASE.md, "After the first release".
-#
-# doi: 10.5281/zenodo.XXXXXXX
-# identifiers:
-#   - type: doi
-#     value: 10.5281/zenodo.XXXXXXX
-#     description: Concept DOI, resolves to the latest version
+doi: 10.5281/zenodo.24570237
+identifiers:
+  - type: doi
+    value: 10.5281/zenodo.24570237
+    description: Concept DOI, resolves to the latest version
 keywords:
   - napari
   - nd2

@@ -90,7 +90,7 @@ def test_a_failure_part_way_does_not_escape_the_slot(qtbot, monkeypatch) -> None
     failing add is caught one level down by _add_planned_layers and never reaches
     the guard. Deleting the whole try/except from _load_into_napari leaves this
     file, test_failed_browse, test_path_anchoring, test_error_handling and
-    test_falsified_gaps all green, 53 tests between them.
+    test_edge_cases all green.
     """
     widget, _viewer = _widget_with_fifteen_layers(qtbot, monkeypatch)
     notes: list[str] = []

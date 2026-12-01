@@ -436,7 +436,7 @@ jobs:
   zenodo-rehearsal:
     # Proves the Zenodo webhook fires on a release this workflow creates, without
     # risking a real one. The tag is deliberately not v*, so it can never start
-    # the release path above. Delete it afterwards -- RELEASE.md says how.
+    # the release path above. Delete the rehearsal release and tag afterwards.
     # `always()` is required because upstream `guard` is skipped on
     # workflow_dispatch, and a skip otherwise propagates down the chain.
     if: >-

@@ -1,16 +1,5 @@
-# The sdist should be able to run the test suite, so tests and their fixtures
-# ship with it along with the packaging and docs a rebuild needs.
-#
-# One condition on that, and it is not a caveat so much as the point. Run the
-# suite from the unpacked sdist, in an environment where napari-nd2-loader is not
-# ALSO installed some other way. tests/conftest.py refuses a run whose package
-# resolves anywhere other than the tree its own conftest belongs to, and an
-# editable or wheel install elsewhere in the environment wins over an unpacked
-# directory. That refusal is the feature: a suite that quietly tested the
-# installed copy while reporting on the sdist is what the guard exists to stop.
-# Two tests need more than the sdist can carry and skip there rather than fail:
-# the sample-gated ones, since .data is pruned, and the one that reads the git
-# HEAD, since an sdist has no repository.
+# The sdist ships the tests so the suite can run from it. Run it in an
+# environment where the package is not also installed another way.
 include README.md
 include CHANGELOG.md
 include CONTRIBUTING.md
@@ -21,24 +10,12 @@ include .pre-commit-config.yaml
 recursive-include napari_nd2_loader *.yaml
 recursive-include tests *.py
 
-# RELEASE.md is a procedure for the maintainer, not part of what is installed.
 exclude RELEASE.md
-# The de-slop allowlist configures scripts/scan.py, and scripts/ is pruned
-# below, so shipping the configuration without the tool it configures would
-# only puzzle whoever unpacked the sdist.
-exclude .deslop-allowlist
 prune .github
 prune build
 prune dist
-# docs/ holds the demo recorder and the images it produces. The README points at
-# those by URL once scripts/pin_readme_assets.py has run, so a copy in every
-# sdist is three megabytes of dead weight; the recorder is a maintainer tool.
-# check-manifest is told about this in pyproject, or it reports them as missing.
+# The README links the docs/ media by URL, and scripts/ is maintainer tooling.
 prune docs
-# Release machinery, for whoever cuts the release from a checkout. Someone
-# building from the sdist has a version already.
 prune scripts
-
-# Sample files fetched on demand for the opt-in real-file tests. They are other
-# people's data and are never redistributed in either artifact.
+# Sample files are other people's data and are never redistributed.
 prune .data

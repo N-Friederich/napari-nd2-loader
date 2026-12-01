@@ -127,7 +127,6 @@ ignore = [
     "docs/**",
     "scripts",
     "scripts/**",
-    ".deslop-allowlist",
     # Fetched on demand by scripts/download_samples.py and never committed.
     ".data",
     ".data/**",

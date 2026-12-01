@@ -7,6 +7,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- Zenodo DOI and napari hub badges in the README, and the DOI in `CITATION.cff`.
+
 ## [0.1.0] - 2026-11-26
 
 First release (renamed from `napari-nd2` to `napari-nd2-loader` / `napari_nd2_loader`

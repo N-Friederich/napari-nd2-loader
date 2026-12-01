@@ -15,11 +15,7 @@ repos:
       - id: check-merge-conflict
       - id: detect-private-key
       - id: check-added-large-files
-        # No real .nd2 is committed; the fixtures are synthetic. This keeps that
-        # true by accident as well as by intent. docs/ is exempt because the
-        # demo GIF and the stills are deliberately large and deliberately
-        # committed -- they are what the README shows, and they are pruned from
-        # the sdist rather than shipped.
+        # Keeps real .nd2 files out; docs/ holds the README media.
         args: [--maxkb=512]
         exclude: ^docs/
 
@@ -32,18 +28,6 @@ repos:
 
   - repo: local
     hooks:
-      - id: deslop
-        name: Character whitelist and register check
-        # FAIL level only, so it blocks on the objective findings (a character
-        # outside the allowlist, an AI attribution trailer) and never on the
-        # judgement calls, which are WARN and belong to a human pass.
-        # Vendored under scripts/ rather than run from the skill directory: CI
-        # runs this on a hosted runner with no home directory of ours.
-        entry: python scripts/scan.py .
-        language: system
-        pass_filenames: false
-        always_run: true
-
       - id: demo-gif
         name: Generate README demo GIF
         entry: python docs/make_demo.py

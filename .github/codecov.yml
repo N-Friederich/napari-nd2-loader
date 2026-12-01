@@ -1,7 +1,7 @@
 # Codecov is informational here, deliberately.
 #
 # The token does not exist until the repository is public and linked on
-# codecov.io (RELEASE.md, one-time setup step 6), and the numbers want a few
+# codecov.io, and the numbers want a few
 # runs before anyone should be held to them. Until then Codecov must not paint a
 # red X on a commit whose tests all passed, and must not comment on pull
 # requests. `informational: true` reports the status and always passes it.
